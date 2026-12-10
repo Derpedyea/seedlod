@@ -50,6 +50,18 @@ public final class LodTree {
 			this.changed |= this.chunks.add(key(chunkX, chunkZ));
 		}
 
+		synchronized void fillOurColumns(int lvl, int sectionX, int sectionZ, long[] raw, boolean[] ours) {
+			int span = 16 >> lvl;
+			boolean isComplete = this.complete;
+			for (int cz = 0; cz < 32; cz += span)
+				for (int cx = 0; cx < 32; cx += span) {
+					boolean free = !this.chunks.contains(key((sectionX * 32 + cx) << lvl >> 4, (sectionZ * 32 + cz) << lvl >> 4))
+						&& (isComplete || onlySky(raw, cx, cz, span));
+					for (int z = cz; z < cz + span; z++)
+						for (int x = cx; x < cx + span; x++) ours[x + z * 32] = free;
+				}
+		}
+
 		synchronized boolean contains(int chunkX, int chunkZ) {
 			return this.chunks.contains(key(chunkX, chunkZ));
 		}
@@ -102,14 +114,7 @@ public final class LodTree {
 	}
 
 	static boolean[] ourColumns(RealChunks real, int lvl, int sectionX, int sectionZ, long[] raw, boolean[] ours) {
-		int span = 16 >> lvl;
-		for (int cz = 0; cz < 32; cz += span)
-			for (int cx = 0; cx < 32; cx += span) {
-				boolean free = !real.contains((sectionX * 32 + cx) << lvl >> 4, (sectionZ * 32 + cz) << lvl >> 4)
-					&& (real.complete || onlySky(raw, cx, cz, span));
-				for (int z = cz; z < cz + span; z++)
-					for (int x = cx; x < cx + span; x++) ours[x + z * 32] = free;
-			}
+		real.fillOurColumns(lvl, sectionX, sectionZ, raw, ours);
 		return ours;
 	}
 

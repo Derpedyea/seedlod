@@ -31,8 +31,10 @@ public final class BiomeFeatures {
 	private final Function<Holder<Biome>, List<HolderSet<PlacedFeature>>> lists;
 	private final Map<Holder<Biome>, Set<PlacedFeature>> sets = new ConcurrentHashMap<>();
 	private final Map<Holder<Biome>, Boolean> freezes = new ConcurrentHashMap<>();
+	private final Map<Holder<Biome>, java.util.BitSet> treeBits = new ConcurrentHashMap<>();
 	/** Every tree-growing feature of the vegetation step, in the order vanilla runs them. */
 	final List<Indexed> trees;
+	final boolean anyFreezes;
 
 	public BiomeFeatures(Collection<Holder<Biome>> possibleBiomes, Function<Holder<Biome>, List<HolderSet<PlacedFeature>>> lists) {
 		this.lists = lists;
@@ -45,10 +47,27 @@ public final class BiomeFeatures {
 		}
 		trees.sort((a, b) -> Integer.compare(a.index, b.index));
 		this.trees = List.copyOf(trees);
+		boolean anyFreeze = false;
+		for (Holder<Biome> biome : possibleBiomes) {
+			if (this.freezes(biome)) anyFreeze = true;
+			this.treeBits(biome);
+		}
+		this.anyFreezes = anyFreeze;
 	}
 
 	List<HolderSet<PlacedFeature>> of(Holder<Biome> biome) {
 		return this.lists.apply(biome);
+	}
+
+	/** Bitset indexed by position in {@link #trees} for fast chunk-level tree filtering. */
+	java.util.BitSet treeBits(Holder<Biome> biome) {
+		return this.treeBits.computeIfAbsent(biome, b -> {
+			java.util.BitSet bits = new java.util.BitSet(this.trees.size());
+			for (int i = 0; i < this.trees.size(); i++) {
+				if (this.has(b, this.trees.get(i).feature())) bits.set(i);
+			}
+			return bits;
+		});
 	}
 
 	/** What vanilla's biome filter asks: does this biome grow that feature? */

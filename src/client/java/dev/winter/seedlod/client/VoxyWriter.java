@@ -1,9 +1,8 @@
 package dev.winter.seedlod.client;
 
 import dev.winter.seedlod.gen.Tile;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import java.util.Arrays;
-import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.concurrent.locks.ReentrantLock;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
@@ -17,8 +16,12 @@ final class VoxyWriter {
 	private final WorldEngine engine;
 	private final Mapper mapper;
 	private final LodTree.RealChunks real;
-	private final Map<BlockState, Integer> blockIds = new IdentityHashMap<>();
-	private final Map<Holder<Biome>, Integer> biomeIds = new IdentityHashMap<>();
+	private final Reference2IntOpenHashMap<BlockState> blockIds = new Reference2IntOpenHashMap<>();
+	private final Reference2IntOpenHashMap<Holder<Biome>> biomeIds = new Reference2IntOpenHashMap<>();
+	private BlockState lastBlockState;
+	private int lastBlockId;
+	private Holder<Biome> lastBiome;
+	private int lastBiomeId;
 	/** One section being built; a writer belongs to one worker thread. */
 	private final long[] data = new long[LodTree.VOXELS];
 	private final boolean[] ours = new boolean[32 * 32];
@@ -27,6 +30,8 @@ final class VoxyWriter {
 		this.engine = engine;
 		this.mapper = engine.getMapper();
 		this.real = LodTree.real(engine);
+		this.blockIds.defaultReturnValue(-1);
+		this.biomeIds.defaultReturnValue(-1);
 	}
 
 	/** Writes a 2x2 group of tiles that share parents, so a parent never gains only some of its children. */
@@ -60,12 +65,17 @@ final class VoxyWriter {
 
 	private void writeTile(Tile tile) {
 		if (LodTree.allReal(this.real, tile.lvl, tile.tileX, tile.tileZ)) return;
+		int maxSolidY = tile.maxSolidY();
+		if (maxSolidY < 0) return;
 		int minSection = Math.floorDiv(tile.voxelMinY, 32);
-		int maxSection = Math.floorDiv(tile.voxelMinY + tile.voxelsY - 1, 32);
+		int maxSection = Math.min(
+			Math.floorDiv(tile.voxelMinY + tile.voxelsY - 1, 32),
+			Math.floorDiv(tile.voxelMinY + maxSolidY, 32) + SKY_SECTIONS
+		);
 		long[] data = this.data;
 		int highestSolid = Integer.MIN_VALUE;
 		for (int sy = minSection; sy <= maxSection; sy++) {
-			boolean blocks = this.build(tile, sy, data);
+			boolean blocks = this.build(tile, sy, maxSolidY, data);
 			if (blocks) highestSolid = sy;
 			else if (highestSolid == Integer.MIN_VALUE || sy > highestSolid + SKY_SECTIONS) continue;
 			this.place(tile.lvl, tile.tileX, sy, tile.tileZ, data);
@@ -73,37 +83,46 @@ final class VoxyWriter {
 	}
 
 	/** Fills {@code out} with one section of the tile. Returns false when it's all air (nothing to draw). */
-	private boolean build(Tile tile, int sy, long[] out) {
+	private boolean build(Tile tile, int sy, int maxSolidY, long[] out) {
 		int baseY = sy * 32 - tile.voxelMinY;
-		if (baseY >= tile.voxelsY) {
+		if (baseY > maxSolidY || baseY >= tile.voxelsY) {
 			Arrays.fill(out, LodTree.UNWRITTEN);
 			return false;
 		}
 		boolean any = false;
-		for (int z = 0; z < 32; z++)
+		BlockState[] states = tile.states;
+		byte[] light = tile.light;
+		Holder<Biome>[] tints = tile.tints;
+		int voxelsY = tile.voxelsY;
+		for (int z = 0; z < 32; z++) {
+			int zRow = z * 32;
+			int zOutBase = z << 5;
 			for (int x = 0; x < 32; x++) {
-				int biome = this.biomeId(tile.tints[x + z * 32]);
-				int colBase = (x + z * 32) * tile.voxelsY;
+				int col = x + zRow;
+				int biome = this.biomeId(tints[col]);
+				int colBase = col * voxelsY;
+				int xzOut = x | zOutBase;
 				for (int ly = 0; ly < 32; ly++) {
 					int y = baseY + ly;
 					long id;
 					if (y < 0) {
 						id = Mapper.airWithLight(0);
-					} else if (y >= tile.voxelsY) {
+					} else if (y > maxSolidY) {
 						id = LodTree.UNWRITTEN;
 					} else {
 						int i = colBase + y;
-						BlockState state = tile.states[i];
+						BlockState state = states[i];
 						if (state == null) {
-							id = Mapper.airWithLight(tile.light[i]);
+							id = Mapper.airWithLight(light[i]);
 						} else {
-							id = Mapper.composeMappingId(tile.light[i], this.blockId(state), biome);
+							id = Mapper.composeMappingId(light[i], this.blockId(state), biome);
 							any = true;
 						}
 					}
-					out[WorldSection.getIndex(x, ly, z)] = id;
+					out[xzOut | (ly << 10)] = id;
 				}
 			}
+		}
 		return any;
 	}
 
@@ -206,10 +225,26 @@ final class VoxyWriter {
 	}
 
 	private int blockId(BlockState state) {
-		return this.blockIds.computeIfAbsent(state, this.mapper::getIdForBlockState);
+		if (state == this.lastBlockState) return this.lastBlockId;
+		int id = this.blockIds.getInt(state);
+		if (id < 0) {
+			id = this.mapper.getIdForBlockState(state);
+			this.blockIds.put(state, id);
+		}
+		this.lastBlockState = state;
+		this.lastBlockId = id;
+		return id;
 	}
 
 	private int biomeId(Holder<Biome> biome) {
-		return this.biomeIds.computeIfAbsent(biome, this.mapper::getIdForBiome);
+		if (biome == this.lastBiome) return this.lastBiomeId;
+		int id = this.biomeIds.getInt(biome);
+		if (id < 0) {
+			id = this.mapper.getIdForBiome(biome);
+			this.biomeIds.put(biome, id);
+		}
+		this.lastBiome = biome;
+		this.lastBiomeId = id;
+		return id;
 	}
 }

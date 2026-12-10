@@ -3,6 +3,6 @@
   "minVersion": "0.8",
   "package": "dev.winter.seedlod.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["CappedProcessorMixin", "EntityTypeMixin", "FallenTreeFeatureMixin", "JigsawPlacementMixin", "JigsawPlacerMixin", "StructurePaletteMixin", "StructurePieceMixin", "StructureTemplateMixin", "TemplateStructurePieceMixin"],
+  "mixins": ["CappedProcessorMixin", "EntityTypeMixin", "FallenTreeFeatureMixin", "FoliagePlacerMixin", "JigsawPlacementMixin", "JigsawPlacerMixin", "MaterialSystemMixin", "StructurePaletteMixin", "StructurePieceMixin", "StructureTemplateMixin", "TemplateStructurePieceMixin", "TreeFeatureMixin"],
   "injectors": { "defaultRequire": 1 }
 }

@@ -1,7 +1,10 @@
 package dev.winter.seedlod.gen;
 
+import it.unimi.dsi.fastutil.objects.Reference2BooleanOpenHashMap;
 import java.util.Arrays;
+import net.minecraft.core.Holder;
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -22,6 +25,7 @@ final class TreePlanter {
 	private final float[] strongest = new float[Tile.SIZE * Tile.SIZE];
 	private final BlockState[] leaves = new BlockState[Tile.SIZE * Tile.SIZE];
 	private final int[] ground = new int[Tile.SIZE * Tile.SIZE];
+	private final Reference2BooleanOpenHashMap<BlockState> holdTreeCache = new Reference2BooleanOpenHashMap<>();
 
 	TreePlanter(BiomeTrees trees, long seed) {
 		this.trees = trees;
@@ -29,6 +33,19 @@ final class TreePlanter {
 	}
 
 	void plant(Tile tile, int originX, int originZ, int step) {
+		// Quick skip: if no biome in this tile grows any trees (e.g. oceans, deserts, plains), do nothing!
+		boolean anyTrees = false;
+		Holder<Biome> lastBiome = null;
+		for (Holder<Biome> b : tile.biomes) {
+			if (b == null || b == lastBiome) continue;
+			lastBiome = b;
+			if (this.trees.of(b).perChunk() > 0) {
+				anyTrees = true;
+				break;
+			}
+		}
+		if (!anyTrees) return;
+
 		Arrays.fill(this.cover, 0);
 		Arrays.fill(this.strongest, 0);
 		this.findGround(tile);
@@ -46,7 +63,10 @@ final class TreePlanter {
 				int top = Math.floorDiv(this.crownTop[column] - 1, step) - tile.voxelMinY;
 				bottom = Math.max(bottom, this.ground[column] + 1);
 				top = Math.max(top, bottom);
-				for (int y = bottom; y <= top && y < tile.voxelsY; y++) this.put(tile, tile.index(x, y, z), this.leaves[column]);
+				for (int y = bottom; y <= top && y < tile.voxelsY; y++) {
+					this.put(tile, tile.index(x, y, z), this.leaves[column]);
+					tile.recordWrite(column, y, true);
+				}
 			}
 	}
 
@@ -58,12 +78,21 @@ final class TreePlanter {
 
 	/** Top solid voxel of each column that trees could stand on, or -1. */
 	private void findGround(Tile tile) {
+		int startY = Math.min(tile.voxelsY - 1, tile.maxSolidY);
+		if (startY < 0) {
+			Arrays.fill(this.ground, -1);
+			return;
+		}
+		BlockState[] states = tile.states;
+		int voxelsY = tile.voxelsY;
 		for (int z = 0; z < Tile.SIZE; z++)
 			for (int x = 0; x < Tile.SIZE; x++) {
-				int y = tile.voxelsY - 1;
-				while (y >= 0 && tile.states[tile.index(x, y, z)] == null) y--;
-				BlockState top = y < 0 ? null : tile.states[tile.index(x, y, z)];
-				this.ground[x + z * Tile.SIZE] = top != null && canHoldTree(top) ? y : -1;
+				int col = x + z * Tile.SIZE;
+				int base = col * voxelsY;
+				int y = startY;
+				while (y >= 0 && states[base + y] == null) y--;
+				BlockState top = y < 0 ? null : states[base + y];
+				this.ground[col] = top != null && this.canHoldTree(top) ? y : -1;
 			}
 	}
 
@@ -71,9 +100,12 @@ final class TreePlanter {
 	 * Mod biomes cover their ground in all sorts of soil, so rather than list what trees grow on, this rules out what
 	 * they never do: water, ice, bare rock, gravel and sand. The biome already says whether there are trees at all.
 	 */
-	private static boolean canHoldTree(BlockState top) {
-		return top.getFluidState().isEmpty() && !top.is(BlockTags.ICE) && !top.is(BlockTags.BASE_STONE_OVERWORLD)
+	private boolean canHoldTree(BlockState top) {
+		if (this.holdTreeCache.containsKey(top)) return this.holdTreeCache.getBoolean(top);
+		boolean ok = top.getFluidState().isEmpty() && !top.is(BlockTags.ICE) && !top.is(BlockTags.BASE_STONE_OVERWORLD)
 			&& !top.is(BlockTags.SAND) && !top.is(Blocks.GRAVEL);
+		this.holdTreeCache.put(top, ok);
+		return ok;
 	}
 
 	private void plantChunk(Tile tile, int cx, int cz, int originX, int originZ, int step) {

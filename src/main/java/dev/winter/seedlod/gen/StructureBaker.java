@@ -22,6 +22,7 @@ import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
 import net.minecraft.world.level.biome.BiomeResolver;
+import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.biome.Climate;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
@@ -66,8 +67,11 @@ final class StructureBaker {
 	private final WorldgenView view;
 	private final DensitySampler.Bound exactDensity;
 	private final DensitySampler.Bound strideDensity;
+	private final @Nullable FastSurfaceSampler fastSurface;
+	private final @Nullable FastBiomes fastBiomes;
 	private final Climate.Sampler climate;
 	private final BiomeResolver biomes;
+	private final BiomeSource fastBiomeSource;
 	private final LevelHeightAccessor heightAccessor;
 	private final HeightGenerator heightGenerator;
 	private final Stage stage;
@@ -101,12 +105,16 @@ final class StructureBaker {
 	private byte[] grpLight = new byte[0];
 
 	StructureBaker(WorldgenView view, DensitySampler.Bound exactDensity, DensitySampler.Bound strideDensity,
+		@Nullable FastSurfaceSampler fastSurface, @Nullable FastBiomes fastBiomes,
 		Climate.Sampler climate, BiomeResolver biomes) {
 		this.view = view;
 		this.exactDensity = exactDensity;
 		this.strideDensity = strideDensity;
+		this.fastSurface = fastSurface;
+		this.fastBiomes = fastBiomes;
 		this.climate = climate;
 		this.biomes = biomes;
+		this.fastBiomeSource = fastBiomes != null ? new FastBiomeSource(view.biomes, biomes) : view.biomes;
 		this.heightAccessor = LevelHeightAccessor.create(view.minY, view.height);
 		this.heightGenerator = new HeightGenerator();
 		this.stage = new Stage(view, biomes);
@@ -117,15 +125,17 @@ final class StructureBaker {
 		this.mipGroups.defaultReturnValue(-1);
 	}
 
-	/** Stamps all surface structures overlapping {@code tile}. */
-	void place(Tile tile) {
+	/** Stamps all surface structures overlapping {@code tile}. Returns true if any column was modified. */
+	boolean place(Tile tile) {
 		Structures structures = this.view.structures;
-		if (structures == null || structures.isEmpty()) return;
+		if (structures == null || structures.isEmpty()) return false;
 		this.touched.clear();
 		structures.stampInto(tile, this, this.touched);
+		if (this.touched.isEmpty()) return false;
 		for (int column = this.touched.nextSetBit(0); column >= 0; column = this.touched.nextSetBit(column + 1)) {
 			tile.relight(column, this.view.seaLevel);
 		}
+		return true;
 	}
 
 	void releaseScratch() {
@@ -177,6 +187,9 @@ final class StructureBaker {
 		int qx = blockX >> 2, qz = blockZ >> 2;
 		int minQy = this.view.minY >> 2;
 		int maxQy = (this.view.minY + this.view.height - 1) >> 2;
+		if (this.fastBiomes != null) {
+			return this.fastBiomes.anyBiomeInColumn(qx, qz, minQy, maxQy, this.view.seaLevel >> 2, set::acceptsBiome);
+		}
 		// Check sea-level / surface region first (hits immediately in the common case).
 		if (set.acceptsBiome(this.biomes.getNoiseBiome(qx, Math.clamp(this.view.seaLevel >> 2, minQy, maxQy), qz))) return true;
 		for (int qy = minQy; qy <= maxQy; qy += 4) {
@@ -221,7 +234,7 @@ final class StructureBaker {
 		Structure structure = holder.value();
 		try {
 			StructureStart start = structure.generate(
-				holder, this.view.dimension, this.view.registries, this.heightGenerator, this.view.biomes,
+				holder, this.view.dimension, this.view.registries, this.heightGenerator, this.fastBiomeSource,
 				this.climate, this.view.randomState, structures.templates, this.view.seed, chunkPos, 0,
 				this.heightAccessor, structure.biomes()::contains
 			);
@@ -492,6 +505,9 @@ final class StructureBaker {
 	}
 
 	private int findSurface(DensitySampler.Bound density, int x, int z, int minY, int maxY) {
+		if (this.fastSurface != null) {
+			return this.fastSurface.findSurfaceBlockY(x, z, minY, maxY);
+		}
 		// Most terrain sits within [seaLevel - 32, seaLevel + 112]; probe that band top-down first.
 		int bandLo = Math.max(minY, this.view.seaLevel - 32);
 		int bandHi = Math.min(maxY, this.view.seaLevel + 112);
@@ -577,13 +593,39 @@ final class StructureBaker {
 		this.grpLight = Arrays.copyOf(this.grpLight, cap);
 	}
 
+	/** BiomeSource delegating noise biome lookups to {@link FastBiomes} + {@link FastClimateTree} instead of vanilla R-tree. */
+	private static final class FastBiomeSource extends BiomeSource {
+		private final BiomeSource delegate;
+		private final BiomeResolver fastResolver;
+
+		FastBiomeSource(BiomeSource delegate, BiomeResolver fastResolver) {
+			this.delegate = delegate;
+			this.fastResolver = fastResolver;
+		}
+
+		@Override
+		protected MapCodec<? extends BiomeSource> codec() {
+			throw new UnsupportedOperationException();
+		}
+
+		@Override
+		protected java.util.stream.Stream<Holder<Biome>> collectPossibleBiomes() {
+			return this.delegate.possibleBiomes().stream();
+		}
+
+		@Override
+		public BiomeResolver createResolver(Climate.Sampler sampler) {
+			return this.fastResolver;
+		}
+	}
+
 	/**
 	 * Lightweight {@link ChunkGenerator} delegating everything to {@code view.generator} except height/column queries,
 	 * which run on this thread's cached density samplers.
 	 */
 	private final class HeightGenerator extends ChunkGenerator {
 		HeightGenerator() {
-			super(view.biomes);
+			super(StructureBaker.this.fastBiomeSource);
 		}
 
 		@Override
