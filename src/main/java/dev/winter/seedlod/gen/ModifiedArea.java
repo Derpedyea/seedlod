@@ -108,8 +108,12 @@ final class ModifiedArea implements TerrainArea {
 	public void setBlock(int x, int y, int z, BlockState state) {
 		int index = this.tile.blockIndex(x, y, z);
 		if (index < 0) return;
-		this.tile.states[index] = state.isAir() ? null : state;
-		this.touched.set(index / this.tile.voxelsY);
+		boolean air = state.isAir();
+		this.tile.states[index] = air ? null : state;
+		int col = index / this.tile.voxelsY;
+		int vy = (y >> this.tile.lvl) - this.tile.voxelMinY;
+		this.tile.recordWrite(col, vy, !air);
+		this.touched.set(col);
 	}
 
 	@Override

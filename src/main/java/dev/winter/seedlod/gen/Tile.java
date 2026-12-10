@@ -34,6 +34,12 @@ public final class Tile {
 	public final Holder<Biome>[] biomes;
 	/** Biome Voxy tints each column with: {@link #biomes} dithered across borders, so they blend from afar. */
 	public final Holder<Biome>[] tints;
+	/** Highest voxel Y index that may hold a non-air block (bounds Frost scans and VoxyWriter). */
+	int maxSolidY;
+	/** Per-column highest voxel Y index that may hold a non-air block (bounds per-column clearing and Tile.cut). */
+	final int[] colTop;
+	/** Per-column highest Y where {@code 0..rockTop[col]} is guaranteed {@code defaultBlock} with {@code light == 0}. */
+	final int[] rockTop;
 
 	Tile(int lvl, int tileX, int tileZ, int voxelMinY, int voxelsY) {
 		this(lvl, tileX * SIZE, tileZ * SIZE, SIZE, voxelMinY, voxelsY);
@@ -63,18 +69,59 @@ public final class Tile {
 			this.light = spare.light;
 			this.biomes = spare.biomes;
 			this.tints = spare.tints;
+			this.colTop = spare.colTop;
+			this.rockTop = spare.rockTop;
 			if (clear) {
-				Arrays.fill(this.states, null);
-				Arrays.fill(this.light, (byte) 0);
-				Arrays.fill(this.biomes, null);
-				Arrays.fill(this.tints, null);
+				int clearTop = Math.min(voxelsY - 1, spare.maxSolidY);
+				if (clearTop >= voxelsY - 1) {
+					Arrays.fill(this.states, null);
+					Arrays.fill(this.light, (byte) 15);
+				} else if (clearTop >= 0) {
+					int cols = size * size;
+					for (int col = 0; col < cols; col++) {
+						int ct = this.colTop[col];
+						if (ct >= 0) {
+							int base = col * voxelsY;
+							int end = Math.min(voxelsY, ct + 1);
+							Arrays.fill(this.states, base, base + end, null);
+							Arrays.fill(this.light, base, base + end, (byte) 15);
+						}
+					}
+				}
+				Arrays.fill(this.colTop, -1);
+				Arrays.fill(this.rockTop, -1);
 			}
 		} else {
 			this.states = new BlockState[size * size * voxelsY];
 			this.light = new byte[size * size * voxelsY];
+			Arrays.fill(this.light, (byte) 15);
 			this.biomes = new Holder[size * size];
 			this.tints = new Holder[size * size];
+			this.colTop = new int[size * size];
+			Arrays.fill(this.colTop, -1);
+			this.rockTop = new int[size * size];
+			Arrays.fill(this.rockTop, -1);
 		}
+		this.maxSolidY = -1;
+	}
+
+	/** Highest voxel Y index that may hold a non-air block, or -1 if empty. */
+	public int maxSolidY() {
+		return this.maxSolidY;
+	}
+
+	/** Records a post-terrain write at {@code (col, vy)}, maintaining {@code maxSolidY}, {@code colTop}, and {@code rockTop}. */
+	void recordWrite(int col, int vy, boolean nonAir) {
+		if (vy <= this.rockTop[col]) this.rockTop[col] = vy - 1;
+		if (nonAir) {
+			if (vy > this.colTop[col]) this.colTop[col] = vy;
+			if (vy > this.maxSolidY) this.maxSolidY = vy;
+		}
+	}
+
+	/** Must be called when writing a non-defaultBlock state or air at {@code (col, vy)} after terrain fill. */
+	void invalidateRock(int col, int vy) {
+		if (vy <= this.rockTop[col]) this.rockTop[col] = vy - 1;
 	}
 
 	public int index(int x, int y, int z) {
@@ -96,8 +143,12 @@ public final class Tile {
 
 	/** The bottom of the voxel above the column's highest state that {@code counts}, or {@code floor} if none does. */
 	int height(int column, Predicate<BlockState> counts, int floor) {
+		return this.heightFrom(column, this.voxelsY - 1, counts, floor);
+	}
+
+	int heightFrom(int column, int startY, Predicate<BlockState> counts, int floor) {
 		int base = column * this.voxelsY;
-		for (int y = this.voxelsY - 1; y >= 0; y--) {
+		for (int y = startY; y >= 0; y--) {
 			BlockState state = this.states[base + y];
 			if (state != null && counts.test(state)) return (this.voxelMinY + y + 1) << this.lvl;
 		}
@@ -129,14 +180,43 @@ public final class Tile {
 	Tile cut(int tileX, int tileZ, @Nullable Tile spare) {
 		Tile out = new Tile(this.lvl, tileX * SIZE, tileZ * SIZE, SIZE, this.voxelMinY, this.voxelsY, spare, false);
 		int offsetX = tileX * SIZE - this.voxelX, offsetZ = tileZ * SIZE - this.voxelZ;
-		for (int z = 0; z < SIZE; z++)
+		int[] srcRockArr = this.rockTop;
+		int[] dstRockArr = out.rockTop;
+		int[] srcTopArr = this.colTop;
+		int[] dstTopArr = out.colTop;
+		int maxTop = -1;
+		int voxelsY = this.voxelsY;
+		for (int z = 0; z < SIZE; z++) {
+			int srcRow = (offsetZ + z) * this.size + offsetX;
+			int dstRow = z * SIZE;
 			for (int x = 0; x < SIZE; x++) {
-				int from = this.index(offsetX + x, 0, offsetZ + z), to = out.index(x, 0, z);
-				System.arraycopy(this.states, from, out.states, to, this.voxelsY);
-				System.arraycopy(this.light, from, out.light, to, this.voxelsY);
-				out.biomes[x + z * SIZE] = this.biomes[offsetX + x + (offsetZ + z) * this.size];
-				out.tints[x + z * SIZE] = this.tints[offsetX + x + (offsetZ + z) * this.size];
+				int srcCol = srcRow + x;
+				int dstCol = dstRow + x;
+				int from = srcCol * voxelsY;
+				int to = dstCol * voxelsY;
+				int srcTop = srcTopArr[srcCol];
+				if (srcTop > maxTop) maxTop = srcTop;
+				int copyLen = Math.min(voxelsY, Math.max(0, srcTop + 1));
+				int clearEnd = Math.min(voxelsY, Math.max(0, dstTopArr[dstCol] + 1));
+				int srcRock = srcRockArr[srcCol];
+				int dstRock = dstRockArr[dstCol];
+				int copyStart = Math.max(0, Math.min(srcRock, dstRock) + 1);
+				if (copyLen > copyStart) {
+					int len = copyLen - copyStart;
+					System.arraycopy(this.states, from + copyStart, out.states, to + copyStart, len);
+					System.arraycopy(this.light, from + copyStart, out.light, to + copyStart, len);
+				}
+				if (clearEnd > copyLen) {
+					Arrays.fill(out.states, to + copyLen, to + clearEnd, null);
+					Arrays.fill(out.light, to + copyLen, to + clearEnd, (byte) 15);
+				}
+				dstTopArr[dstCol] = srcTop;
+				dstRockArr[dstCol] = srcRock;
+				out.biomes[dstCol] = this.biomes[srcCol];
+				out.tints[dstCol] = this.tints[srcCol];
 			}
+		}
+		out.maxSolidY = maxTop;
 		return out;
 	}
 }

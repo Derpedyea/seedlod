@@ -19,7 +19,6 @@ import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
 import net.minecraft.world.level.levelgen.material.MaterialRuleContext;
-import net.minecraft.world.level.levelgen.material.rule.RuleEvaluator;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -42,9 +41,17 @@ public final class TileGen implements AutoCloseable {
 	private final DensitySampler.Bound exactDensity;
 	/** Coarser: interpolation stripped, sampled straight at the voxel stride. */
 	private final DensitySampler.Bound strideDensity;
+	/** Fast analytical surface-band sampler for Overworld-family dimensions; null falls back to generic sampling. */
+	private final @Nullable FastSurfaceSampler fastSurface;
+	/** Fast batch biome sampler for MultiNoiseBiomeSource; null falls back to generic BiomeResolver. */
+	private final @Nullable FastBiomes fastBiomes;
 	private final BiomeResolver biomes;
 	private final MaterialRuleContext ruleContext;
-	private final RuleEvaluator rule;
+	private final FastMaterialRules rules;
+	private final FastMaterialRules.EvalState ruleEval;
+	private final @Nullable FastPerlin fastSurfaceNoise;
+	private final boolean hasXoroSurfaceRnd;
+	private final long surfaceSeedLo, surfaceSeedHi;
 	private final BiomeCache biomeCache = new BiomeCache();
 	private final TreePlanter planter;
 	private final RealTrees realTrees;
@@ -65,6 +72,8 @@ public final class TileGen implements AutoCloseable {
 	private boolean[] solid = new boolean[0];
 	private int[] top = new int[0];
 	private int[] topVoxel = new int[0];
+	private int[] colSolidFloor = new int[0];
+	private float[] surfaceNoiseGrid = new float[0];
 	/** Last call's tiles, whose arrays the next call reuses (so what we return is only good until then). */
 	private final @Nullable Tile[] spareArea = new Tile[LEVELS];
 	private final @Nullable Tile[][] spareTiles = new Tile[LEVELS][4];
@@ -75,24 +84,57 @@ public final class TileGen implements AutoCloseable {
 		this.view = view;
 		this.bufferPool = view.randomState.acquireDensityBufferPool();
 		SamplerContext context = SamplerContext.builder().useBufferArena(this.bufferPool).enableCaches().build();
-		DensitySamplerSet samplers = view.randomState.samplersWithContext(context);
+		DensitySamplerSet rawSamplers = view.randomState.samplersWithContext(context);
+		java.util.Map<DensityFunction, DensitySampler.Bound> optCache = new java.util.IdentityHashMap<>();
+		DensitySamplerSet samplers = fn -> optCache.computeIfAbsent(fn, f -> FastDensity.optimize(rawSamplers.get(f)));
 		this.exactDensity = samplers.get(view.settings.noiseRouter().finalDensity());
 		this.strideDensity = samplers.get(stripInterpolation(view.settings.noiseRouter().finalDensity()));
+		this.fastSurface = FastSurfaceSampler.tryBuild(view.settings.noiseRouter().finalDensity(), rawSamplers, samplers);
+		this.fastBiomes = FastBiomes.tryBuild(view, rawSamplers, samplers, this.fastSurface);
 		int[] cell = interpolationCell(view.settings.noiseRouter().finalDensity());
 		this.cellXz = cell[0];
 		this.cellY = cell[1];
-		var climate = view.randomState.createClimateSampler(context);
-		this.biomes = view.biomes.createResolver(climate);
+		var climate = this.fastBiomes != null ? this.fastBiomes.asClimateSampler() : view.randomState.createClimateSampler(context);
+		this.biomes = this.fastBiomes != null ? this.fastBiomes.asResolver() : view.biomes.createResolver(climate);
+		DensityFunction prelimFn = view.randomState.surfaceSystem().preliminarySurfaceFunction();
+		DensitySamplerSet ruleSamplers = this.fastSurface == null ? samplers : fn -> {
+			if (fn == prelimFn) {
+				FastSurfaceSampler fs = this.fastSurface;
+				return new DensitySampler.Bound(new DensitySampler() {
+					@Override
+					public void sampleVolume(SamplerContext c, net.minecraft.world.level.levelgen.densityfunction.DensityBuffer out, DensityVolume vol) {
+						DensitySampler.sampleVolumeNaive(c, out, vol, this);
+					}
+					@Override
+					public float sampleValue(SamplerContext c, int x, int y, int z) {
+						return fs.preliminarySurfaceLevel(x, z);
+					}
+				}, context);
+			}
+			return samplers.get(fn);
+		};
 		// A single-block expected volume keeps rules that prefill a whole chunk (ore veins) from sampling anything up
 		// front; they fall back to sampling the few positions we actually ask about.
 		this.ruleContext = new MaterialRuleContext(
-			view.randomState.surfaceSystem(), view.randomState, new DensityVolume(1, 1, 1, 0, 0, 0), samplers,
+			view.randomState.surfaceSystem(), view.randomState, new DensityVolume(1, 1, 1, 0, 0, 0), ruleSamplers,
 			pos -> this.biomeCache.get(pos), view.genContext, null
 		);
-		this.rule = view.settings.materialRule().value().compile(this.ruleContext);
+		this.rules = new FastMaterialRules(view.settings.materialRule().value(), this.ruleContext, view);
+		this.ruleEval = new FastMaterialRules.EvalState(this.ruleContext, this.fastSurface);
+		var surfaceSys = view.randomState.surfaceSystem();
+		this.fastSurfaceNoise = FastPerlin.of(surfaceSys.surfaceNoise);
+		if (surfaceSys.noiseRandom instanceof net.minecraft.world.level.levelgen.XoroshiroRandomSource.XoroshiroPositionalRandomFactory xf) {
+			this.hasXoroSurfaceRnd = true;
+			this.surfaceSeedLo = xf.seedLo;
+			this.surfaceSeedHi = xf.seedHi;
+		} else {
+			this.hasXoroSurfaceRnd = false;
+			this.surfaceSeedLo = 0L;
+			this.surfaceSeedHi = 0L;
+		}
 		this.planter = new TreePlanter(view.trees, view.randomState.seed());
 		this.realTrees = new RealTrees(view, this.biomes);
-		this.structures = new StructureBaker(view, this.exactDensity, this.strideDensity, climate, this.biomes);
+		this.structures = new StructureBaker(view, this.exactDensity, this.strideDensity, this.fastSurface, this.fastBiomes, climate, this.biomes);
 		this.frost = new Frost(view);
 		this.modified = new ModifiedArea(view);
 	}
@@ -167,7 +209,10 @@ public final class TileGen implements AutoCloseable {
 		this.solid = new boolean[0];
 		this.top = new int[0];
 		this.topVoxel = new int[0];
+		this.colSolidFloor = new int[0];
+		this.surfaceNoiseGrid = new float[0];
 		this.biomeCache.clear();
+		if (this.fastSurface != null) this.fastSurface.releaseScratch();
 		this.realTrees.releaseScratch();
 		this.structures.releaseScratch();
 	}
@@ -205,8 +250,8 @@ public final class TileGen implements AutoCloseable {
 		try {
 			int margin = RealTrees.MARGIN >> lvl;
 			Tile area = this.spareArea[lvl] = this.terrain(lvl, groupX * 2 * Tile.SIZE - margin, groupZ * 2 * Tile.SIZE - margin, 2 * Tile.SIZE + 2 * margin, this.spareArea[lvl]);
-			if (this.placeStructures) this.structures.place(area);
-			this.realTrees.plant(area);
+			boolean hadStructures = this.placeStructures && this.structures.place(area);
+			this.realTrees.plant(area, this.topVoxel, hadStructures);
 			this.frost.apply(area);
 			for (int i = 0; i < 4; i++) group[i] = this.spareTiles[lvl][i] = area.cut(groupX * 2 + (i & 1), groupZ * 2 + (i >> 1), this.spareTiles[lvl][i]);
 			return group;
@@ -223,66 +268,159 @@ public final class TileGen implements AutoCloseable {
 		int voxelMinY = Math.floorDiv(this.view.minY, step);
 		int voxelMaxY = Math.ceilDiv(this.view.minY + this.view.height, step);
 		int voxelsY = voxelMaxY - voxelMinY;
-		Tile tile = new Tile(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, spare, true);
+		Tile tile = new Tile(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, spare, false);
 		this.biomeCache.maybeTrim();
 
 		if (this.solid.length < size * size * voxelsY) this.solid = new boolean[size * size * voxelsY];
 		boolean[] solid = this.solid;
-		Arrays.fill(solid, 0, size * size * voxelsY, false);
-		int bandLo = this.sampleSolid(tile, solid, originX, originZ, step);
-
-		// Height of the top solid voxel per column, in blocks; feeds the rules' slope checks.
 		if (this.top.length < size * size) {
 			this.top = new int[size * size];
 			this.topVoxel = new int[size * size];
+			this.colSolidFloor = new int[size * size];
 		}
 		int[] top = this.top;
 		int[] topVoxel = this.topVoxel;
-		for (int z = 0; z < size; z++) {
-			for (int x = 0; x < size; x++) {
-				int column = x + z * size;
-				int base = column * voxelsY;
-				int y = voxelsY - 1;
-				while (y >= 0 && !solid[base + y]) y--;
-				topVoxel[column] = y;
-				top[column] = y < 0 ? this.view.minY : (voxelMinY + y) * step + step - 1;
+		int[] colSolidFloor = this.colSolidFloor;
+		boolean useFastSurface = this.fastSurface != null && this.plantTrees;
+		int bandLo = 0;
+		if (useFastSurface) {
+			this.fastSurface.sampleSolid(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, RULE_DEPTH_BLOCKS);
+			for (int col = 0; col < size * size; col++) {
+				int y = topVoxel[col];
+				top[col] = y < 0 ? this.view.minY : (voxelMinY + y) * step + step - 1;
+			}
+		} else {
+			Arrays.fill(solid, 0, size * size * voxelsY, false);
+			bandLo = this.sampleSolid(tile, solid, originX, originZ, step);
+			for (int z = 0; z < size; z++) {
+				for (int x = 0; x < size; x++) {
+					int column = x + z * size;
+					int base = column * voxelsY;
+					int y = voxelsY - 1;
+					while (y >= 0 && !solid[base + y]) y--;
+					topVoxel[column] = y;
+					top[column] = y < 0 ? this.view.minY : (voxelMinY + y) * step + step - 1;
+				}
 			}
 		}
 
 		int seaVoxel = this.view.defaultFluid.isAir() ? -1
 			: Math.clamp(Math.floorDiv(this.view.seaLevel - 1 - half, step) - voxelMinY, -1, voxelsY - 1);
-		for (int z = 0; z < size; z++) {
-			int blockZ = originZ + z * step + half;
-			for (int x = 0; x < size; x++) {
-				int blockX = originX + x * step + half;
-				int column = x + z * size;
-				int surfaceY = Math.max(top[column], this.view.seaLevel - 1);
-				Holder<Biome> tint = this.biomeBlend == 0 ? null : this.tintBiome(blockX, surfaceY, blockZ, step);
-				Holder<Biome> biome = this.biomeCache.surface(blockX, surfaceY, blockZ);
-				tile.biomes[column] = biome;
-				tile.tints[column] = tint != null ? tint : biome;
 
-				int gradientX = (top[Math.min(x + 1, size - 1) + z * size] - top[Math.max(x - 1, 0) + z * size]) / step;
-				int gradientZ = (top[x + Math.min(z + 1, size - 1) * size] - top[x + Math.max(z - 1, 0) * size]) / step;
-				this.ruleContext.updateXZ(blockX, blockZ, gradientX, gradientZ);
-				this.fillColumn(tile, solid, column, topVoxel[column], bandLo, seaVoxel, blockX, blockZ, step);
+		// Pass 1: fill tile.biomes (batch-vectorized for MultiNoiseBiomeSource, sharing FastSurfaceSampler's 2D caches).
+		if (this.fastBiomes != null) {
+			this.fastBiomes.fillTileBiomes(tile, top, originX, originZ, step, this.view.seaLevel);
+		} else {
+			for (int z = 0; z < size; z++) {
+				int blockZ = originZ + z * step + half;
+				for (int x = 0; x < size; x++) {
+					int blockX = originX + x * step + half;
+					int column = x + z * size;
+					int surfaceY = Math.max(top[column], this.view.seaLevel - 1);
+					tile.biomes[column] = this.biomeCache.at(blockX, surfaceY, blockZ);
+				}
 			}
 		}
+
+		// Pass 2: fill tile.tints. Compute hashed offset first and read directly from tileBiomes whenever it lands
+		// inside the tile (zero extra climate evaluations for ~95-99% of all columns, including most border columns).
+		Holder<Biome>[] tileBiomes = tile.biomes;
+		Holder<Biome>[] tileTints = tile.tints;
+		if (this.biomeBlend == 0) {
+			System.arraycopy(tileBiomes, 0, tileTints, 0, size * size);
+		} else {
+			int spread = this.biomeBlend + step;
+			int seaM1 = this.view.seaLevel - 1;
+			for (int z = 0; z < size; z++) {
+				int blockZ = originZ + z * step + half;
+				long bzHash = blockZ * 0xC2B2AE3D27D4EB4FL;
+				int zCur = z * size;
+				for (int x = 0; x < size; x++) {
+					int blockX = originX + x * step + half;
+					long h = mix(blockX * 0x9E3779B97F4A7C15L + bzHash);
+					int dx = (int) (((h & 0xFFFF) - (h >>> 16 & 0xFFFF)) * spread >> 16);
+					int dz = (int) (((h >>> 32 & 0xFFFF) - (h >>> 48)) * spread >> 16);
+					int tx = (blockX + dx - originX) >> lvl;
+					int tz = (blockZ + dz - originZ) >> lvl;
+					int col = x + zCur;
+					if (tx >= 0 && tx < size && tz >= 0 && tz < size) {
+						tileTints[col] = tileBiomes[tx + tz * size];
+					} else {
+						tileTints[col] = this.biomeCache.at(blockX + dx, Math.max(top[col], seaM1), blockZ + dz);
+					}
+				}
+			}
+		}
+		// Pass 3: run biome-specialized inline-compiled material rules and fill columns.
+		boolean skipOreVeins = this.plantTrees;
+		boolean cullHidden = this.plantTrees && step <= 2;
+		int cols = size * size;
+		boolean hasBatchSurface = this.fastSurfaceNoise != null && this.hasXoroSurfaceRnd;
+		if (hasBatchSurface) {
+			if (this.surfaceNoiseGrid.length < cols) this.surfaceNoiseGrid = new float[cols];
+			this.fastSurfaceNoise.sampleAtY0Grid(this.surfaceNoiseGrid, originX + half, originZ + half, step, step, size, size, 1.0);
+		}
+		float[] sNoiseGrid = this.surfaceNoiseGrid;
+		long sLo = this.surfaceSeedLo, sHi = this.surfaceSeedHi;
+		FastMaterialRules.EvalState evalState = this.ruleEval;
+		int maxSolidY = seaVoxel;
+		Holder<Biome> lastBiome = null;
+		FastMaterialRules.CompiledBiome activeCompiled = null;
+		for (int z = 0; z < size; z++) {
+			int blockZ = originZ + z * step + half;
+			int zRow = z * size;
+			int zPrev = Math.max(z - 1, 0) * size;
+			int zNext = Math.min(z + 1, size - 1) * size;
+			boolean zEdge = z == 0 || z == size - 1;
+			for (int x = 0; x < size; x++) {
+				int blockX = originX + x * step + half;
+				int column = x + zRow;
+				Holder<Biome> biome = tileBiomes[column];
+				if (biome != lastBiome) {
+					lastBiome = biome;
+					activeCompiled = this.rules.forBiome(biome, skipOreVeins);
+				}
+
+				int xPrev = Math.max(x - 1, 0), xNext = Math.min(x + 1, size - 1);
+				int gradientX = (top[xNext + zRow] - top[xPrev + zRow]) / step;
+				int gradientZ = (top[x + zNext] - top[x + zPrev]) / step;
+				int surfaceDepth;
+				if (hasBatchSurface && !activeCompiled.needsVanillaContext()) {
+					long lo = Mth.getSeed(blockX, 0, blockZ) ^ sLo;
+					long hi = sHi;
+					if ((lo | hi) == 0L) {
+						lo = -7046029254386353131L;
+						hi = 7640891576956012809L;
+					}
+					long next = Long.rotateLeft(lo + hi, 17) + lo;
+					double rnd = (next >>> 11) * 1.1102230246251565E-16;
+					surfaceDepth = (int) ((double) sNoiseGrid[column] * 2.75 + 3.0 + rnd * 0.25);
+				} else {
+					this.biomeCache.setColumn(biome);
+					this.ruleContext.updateXZ(blockX, blockZ, gradientX, gradientZ);
+					surfaceDepth = this.ruleContext.surfaceDepth();
+				}
+				evalState.setXZ(blockX, blockZ, gradientX, gradientZ, surfaceDepth);
+
+				int tv = topVoxel[column];
+				if (tv > maxSolidY) maxSolidY = tv;
+				int exposedFloor = 0;
+				if (cullHidden && !zEdge && x > 0 && x < size - 1 && tv >= 0) {
+					int minNb = Math.min(
+						Math.min(topVoxel[xPrev + zRow], topVoxel[xNext + zRow]),
+						Math.min(topVoxel[x + zPrev], topVoxel[x + zNext])
+					);
+					// Always run rules on the top 2 voxels (for tree dirt/podzol) plus any side-exposed cliff voxels.
+					exposedFloor = Math.min(tv - 1, minNb);
+				}
+				int solidFloor = useFastSurface ? colSolidFloor[column] : (tv >= bandLo ? bandLo : 0);
+				this.fillColumn(tile, solid, column, tv, solidFloor, seaVoxel, exposedFloor, activeCompiled, evalState, step);
+			}
+		}
+		tile.maxSolidY = maxSolidY;
 		// Before trees, so they grow on the edited ground.
 		this.modified.modify(tile);
 		return tile;
-	}
-
-	/**
-	 * The biome at a hashed spot near the column, up to {@link #biomeBlend} plus one voxel away each way, nearer
-	 * spots likelier (the sum of two uniform rolls). Hashed from the world position, so every tile and level agrees.
-	 */
-	private Holder<Biome> tintBiome(int blockX, int surfaceY, int blockZ, int step) {
-		long h = mix(blockX * 0x9E3779B97F4A7C15L + blockZ * 0xC2B2AE3D27D4EB4FL);
-		int spread = this.biomeBlend + step;
-		int dx = (int) (((h & 0xFFFF) - (h >>> 16 & 0xFFFF)) * spread >> 16);
-		int dz = (int) (((h >>> 32 & 0xFFFF) - (h >>> 48)) * spread >> 16);
-		return this.biomeCache.at(blockX + dx, surfaceY, blockZ + dz);
 	}
 
 	/** SplitMix64's finaliser. */
@@ -331,10 +469,13 @@ public final class TileGen implements AutoCloseable {
 			);
 			// The band spans every column's topmost solid scout. Caves under that are left solid: nobody sees them.
 			int lowestTop = scouts, highestSolid = -1;
-			try (ScopedDensityBuffer buffer = density.sampleVolume(scout)) {
+			try (ScopedDensityBuffer buffer = density.context().acquireBuffer(scout)) {
+				FastDensity.sampleForSign(density, buffer, scout);
+				float[] bv = buffer.values;
 				for (int column = 0; column < across * across; column++) {
 					int y = scouts - 1;
-					while (y >= 0 && buffer.get(y + column * scouts) <= 0.0F) y--;
+					int base = column * scouts;
+					while (y >= 0 && bv[base + y] <= 0.0F) y--;
 					if (y < 0) continue;
 					lowestTop = Math.min(lowestTop, y);
 					highestSolid = Math.max(highestSolid, y);
@@ -358,9 +499,14 @@ public final class TileGen implements AutoCloseable {
 		DensityVolume volume = new DensityVolume(
 			tile.size, bandSize, tile.size, originX + half, (voxelMinY + bandLo) * step + half, originZ + half, step, step, step
 		);
-		try (ScopedDensityBuffer buffer = density.sampleVolume(volume)) {
-			for (int column = 0; column < tile.size * tile.size; column++)
-				for (int y = 0; y < bandSize; y++) solid[bandLo + y + column * voxelsY] = buffer.get(y + column * bandSize) > 0.0F;
+		try (ScopedDensityBuffer buffer = density.context().acquireBuffer(volume)) {
+			FastDensity.sampleForSign(density, buffer, volume);
+			float[] bv = buffer.values;
+			for (int column = 0; column < tile.size * tile.size; column++) {
+				int dstBase = bandLo + column * voxelsY;
+				int srcBase = column * bandSize;
+				for (int y = 0; y < bandSize; y++) solid[dstBase + y] = bv[srcBase + y] > 0.0F;
+			}
 		}
 		this.extendBand(tile, solid, density, originX, originZ, step, bandLo, bandHi);
 		return bandLo;
@@ -452,54 +598,72 @@ public final class TileGen implements AutoCloseable {
 		int minX = originX + half, maxX = originX + (tile.size - 1) * step + half;
 		int minZ = originZ + half, maxZ = originZ + (tile.size - 1) * step + half;
 		int minY = tile.voxelMinY * step + half, maxY = (tile.voxelMinY + tile.voxelsY - 1) * step + half;
+		int scoutXz = Math.max(this.cellXz, (SCOUT_BLOCKS / this.cellXz) * this.cellXz);
+		int scoutY = Math.max(this.cellY, (SCOUT_BLOCKS / this.cellY) * this.cellY);
 		int x0 = Math.floorDiv(minX, this.cellXz) * this.cellXz, z0 = Math.floorDiv(minZ, this.cellXz) * this.cellXz;
 		int y0 = Math.floorDiv(minY, this.cellY) * this.cellY;
-		int nx = Math.ceilDiv(maxX - x0, this.cellXz) + 1, nz = Math.ceilDiv(maxZ - z0, this.cellXz) + 1;
-		int ny = Math.ceilDiv(maxY - y0, this.cellY) + 1;
-		DensityVolume corners = new DensityVolume(nx, ny, nz, x0, y0, z0, this.cellXz, this.cellY, this.cellXz);
+		int nx = Math.ceilDiv(maxX - x0, scoutXz) + 1, nz = Math.ceilDiv(maxZ - z0, scoutXz) + 1;
+		int ny = Math.ceilDiv(maxY - y0, scoutY) + 1;
+		DensityVolume corners = new DensityVolume(nx, ny, nz, x0, y0, z0, scoutXz, scoutY, scoutXz);
 		int lowestTop = Integer.MAX_VALUE, highestSolid = Integer.MIN_VALUE;
-		try (ScopedDensityBuffer buffer = this.exactDensity.sampleVolume(corners)) {
-			for (int z = 0; z < nz; z++)
-				for (int x = 0; x < nx; x++) {
-					int y = ny - 1;
-					while (y >= 0 && buffer.get(corners.indexUnchecked(x, y, z)) <= 0.0F) y--;
-					if (y < 0) continue;
-					lowestTop = Math.min(lowestTop, y);
-					highestSolid = Math.max(highestSolid, y);
-				}
+		try (ScopedDensityBuffer buffer = this.exactDensity.context().acquireBuffer(corners)) {
+			FastDensity.sampleForSign(this.exactDensity, buffer, corners);
+			float[] bv = buffer.values;
+			for (int column = 0; column < nx * nz; column++) {
+				int y = ny - 1;
+				int base = column * ny;
+				while (y >= 0 && bv[base + y] <= 0.0F) y--;
+				if (y < 0) continue;
+				lowestTop = Math.min(lowestTop, y);
+				highestSolid = Math.max(highestSolid, y);
+			}
 		}
 		if (highestSolid < 0) return null;
 		// Slack as the plain scout has: a scout step below the lowest top, and above the highest solid corner's cell.
-		int loBlock = y0 + lowestTop * this.cellY - SCOUT_BLOCKS;
-		int hiBlock = y0 + highestSolid * this.cellY + this.cellY + SCOUT_BLOCKS;
+		int loBlock = y0 + lowestTop * scoutY - scoutY;
+		int hiBlock = y0 + highestSolid * scoutY + scoutY + this.cellY;
 		int bandLo = Math.clamp(Math.floorDiv(loBlock, step) - tile.voxelMinY, 0, tile.voxelsY - 1);
 		int bandHi = Math.clamp(Math.floorDiv(hiBlock, step) - tile.voxelMinY, bandLo, tile.voxelsY - 1);
 		return new int[]{bandLo, bandHi};
 	}
 
-	/** Mirrors vanilla's surface pass over one column, top down, in voxel steps. */
-	private void fillColumn(Tile tile, boolean[] solid, int column, int topVoxel, int bandLo, int seaVoxel, int blockX, int blockZ, int step) {
+	/** Mirrors vanilla's surface pass over one column, top down, in voxel steps, preserving colTop/rockTop invariants. */
+	private void fillColumn(Tile tile, boolean[] solid, int column, int topVoxel, int solidFloor, int seaVoxel,
+		int exposedFloor, FastMaterialRules.CompiledBiome compiled, FastMaterialRules.EvalState evalState, int step) {
 		int voxelsY = tile.voxelsY;
 		int base = column * voxelsY;
 		int startY = Math.max(topVoxel, seaVoxel);
-		// Everything above both terrain and sea level is open sky.
-		if (startY + 1 < voxelsY) Arrays.fill(tile.light, base + startY + 1, base + voxelsY, (byte) 15);
-		if (startY < 0) return;
+		int prevColTop = tile.colTop[column];
+		tile.colTop[column] = startY;
+		@Nullable BlockState[] states = tile.states;
+		byte[] light = tile.light;
+
+		// Clear only voxels above startY that might still hold blocks from the recycled spare tile's same column.
+		if (prevColTop > startY) {
+			int from = base + Math.max(0, startY + 1);
+			int to = base + Math.min(voxelsY, prevColTop + 1);
+			Arrays.fill(states, from, to, null);
+			Arrays.fill(light, from, to, (byte) 15);
+		}
+		if (startY < 0) {
+			tile.rockTop[column] = -1;
+			return;
+		}
 
 		int half = step >> 1;
 		int seaLevel = this.view.seaLevel;
-		int solidFloor = topVoxel >= bandLo ? bandLo : 0;
 		int stoneAbove = 0;
 		int waterHeight = Integer.MIN_VALUE;
 		int ceilingY = Integer.MAX_VALUE;
-		@Nullable BlockState[] states = tile.states;
-		byte[] light = tile.light;
 		BlockState defaultBlock = this.view.defaultBlock;
+		FastMaterialRules.FastRule fastRule = compiled.rule();
+		boolean needsVanilla = compiled.needsVanillaContext();
 
 		for (int y = startY; y >= 0; y--) {
 			int index = base + y;
 			int blockY = (tile.voxelMinY + y) * step + half;
-			if (!solid[index]) {
+			boolean isSolid = y <= topVoxel && (y < solidFloor || solid[index]);
+			if (!isSolid) {
 				stoneAbove = 0;
 				if (blockY < seaLevel) {
 					if (waterHeight == Integer.MIN_VALUE) waterHeight = Math.min(seaLevel, (tile.voxelMinY + y + 1) * step);
@@ -508,33 +672,48 @@ public final class TileGen implements AutoCloseable {
 					light[index] = (byte) Mth.clamp(15 - (waterHeight - (tile.voxelMinY + y + 1) * step), 0, 15);
 				} else {
 					waterHeight = Integer.MIN_VALUE;
+					states[index] = null;
 					light[index] = 15;
 				}
 				continue;
 			}
 
 			if (ceilingY >= y) {
-				int below = y - 1;
-				while (below >= solidFloor && solid[base + below]) below--;
-				ceilingY = below < solidFloor ? 0 : below + 1;
+				if (y < solidFloor) {
+					ceilingY = 0;
+				} else {
+					int below = y - 1;
+					while (below >= solidFloor && solid[base + below]) below--;
+					ceilingY = below < solidFloor ? 0 : below + 1;
+				}
 			}
 			int depthAbove = stoneAbove == 0 ? 1 : 1 + stoneAbove * step;
 			stoneAbove++;
 
-			// Deep solid rock touching the world floor is out of sight: bulk-fill the rest of the column.
-			if (depthAbove > RULE_DEPTH_BLOCKS && ceilingY == 0) {
-				Arrays.fill(states, base, base + y + 1, defaultBlock);
+			// Deep solid rock (or fully occluded subsurface rock): only fill above the recycled tile's existing rockTop!
+			if (ceilingY == 0 && (depthAbove > RULE_DEPTH_BLOCKS || (exposedFloor > 0 && y < exposedFloor))) {
+				int oldRock = tile.rockTop[column];
+				if (y > oldRock) {
+					int from = base + Math.max(0, oldRock + 1);
+					int to = base + y + 1;
+					Arrays.fill(states, from, to, defaultBlock);
+					Arrays.fill(light, from, to, (byte) 0);
+				}
+				tile.rockTop[column] = y;
 				return;
 			}
 
 			int depthBelow = (y - ceilingY) * step + 1;
 			BlockState state = null;
 			if (depthAbove <= RULE_DEPTH_BLOCKS || (ceilingY > 0 && depthBelow <= RULE_DEPTH_BLOCKS)) {
-				this.ruleContext.updateY(depthAbove, depthBelow, waterHeight, blockY);
-				state = this.rule.tryApply(blockX, blockY, blockZ);
+				evalState.setY(depthAbove, depthBelow, waterHeight, blockY);
+				if (needsVanilla) this.ruleContext.updateY(depthAbove, depthBelow, waterHeight, blockY);
+				state = fastRule.apply(evalState);
 			}
 			states[index] = state != null ? state : defaultBlock;
+			light[index] = 0;
 		}
+		tile.rockTop[column] = -1;
 	}
 
 	@Override
@@ -561,6 +740,10 @@ public final class TileGen implements AutoCloseable {
 		}
 
 		/** Sets the column the rules ask about. */
+		void setColumn(Holder<Biome> biome) {
+			this.column = biome;
+		}
+
 		Holder<Biome> surface(int blockX, int surfaceY, int blockZ) {
 			return this.column = this.at(blockX, surfaceY, blockZ);
 		}

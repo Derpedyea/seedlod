@@ -65,8 +65,8 @@ public final class Structures {
 	private final List<VisibleSet> sets;
 	private final ReentrantLock[] bakeLocks = new ReentrantLock[LOCK_STRIPES];
 
-	/** Bounded LRU cache of full-detail structures (levels 0..4). Evicted entries downgrade into {@link #coarseCache}. */
-	private final Map<Long, BakedStructure> fullCache;
+	/** Lock-free bounded cache of full-detail structures (levels 0..4); evicted entries downgrade to {@link #coarseCache}. */
+	private final ConcurrentHashMap<Long, BakedStructure> fullCache = new ConcurrentHashMap<>(MAX_FULL_CACHE + 16);
 	/** Lock-free cache of coarse-only (levels 3..4) structures and {@link BakedStructure#EMPTY} misses. */
 	private final ConcurrentHashMap<Long, BakedStructure> coarseCache = new ConcurrentHashMap<>(2048);
 
@@ -91,16 +91,21 @@ public final class Structures {
 			}
 		}
 		this.sets = List.copyOf(visible);
+	}
 
-		this.fullCache = Collections.synchronizedMap(new LinkedHashMap<>(MAX_FULL_CACHE + 16, 0.75F, true) {
-			@Override
-			protected boolean removeEldestEntry(Map.Entry<Long, BakedStructure> eldest) {
-				if (this.size() <= MAX_FULL_CACHE) return false;
-				BakedStructure dropped = eldest.getValue();
-				if (dropped != BakedStructure.EMPTY) putCoarse(eldest.getKey(), dropped.downgradeToCoarse());
-				return true;
+	private void putFull(Long key, BakedStructure value) {
+		if (this.fullCache.size() >= MAX_FULL_CACHE) {
+			// Downgrade half of fullCache entries to coarse-only so memory stays bounded without a global lock.
+			int toDrop = MAX_FULL_CACHE >> 1;
+			for (var it = this.fullCache.entrySet().iterator(); it.hasNext() && toDrop > 0; ) {
+				var e = it.next();
+				BakedStructure dropped = e.getValue();
+				if (dropped != BakedStructure.EMPTY) this.putCoarse(e.getKey(), dropped.downgradeToCoarse());
+				it.remove();
+				toDrop--;
 			}
-		});
+		}
+		this.fullCache.put(key, value);
 	}
 
 	private void putCoarse(Long key, BakedStructure value) {
@@ -208,7 +213,7 @@ public final class Structures {
 			if (baked == BakedStructure.EMPTY || coarseOnly) {
 				this.putCoarse(key, baked);
 			} else {
-				this.fullCache.put(key, baked);
+				this.putFull(key, baked);
 				this.coarseCache.remove(key);
 			}
 			return baked;
@@ -218,6 +223,11 @@ public final class Structures {
 	}
 
 	private @Nullable BakedStructure lookup(Long key, int neededLvl) {
+		if (neededLvl >= BakedStructure.COARSE_LEVEL) {
+			BakedStructure coarse = this.coarseCache.get(key);
+			if (coarse != null) return coarse;
+			return this.fullCache.get(key);
+		}
 		BakedStructure full = this.fullCache.get(key);
 		if (full != null) return full;
 		BakedStructure coarse = this.coarseCache.get(key);

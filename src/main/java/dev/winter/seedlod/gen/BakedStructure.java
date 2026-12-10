@@ -100,12 +100,14 @@ final class BakedStructure {
 				if (states[idx] != null) {
 					states[idx] = null;
 					light[idx] = 15;
+					tile.invalidateRock(column, vy);
 					touched.set(column);
 				}
 			} else {
 				states[idx] = state;
 				int bl = (int) ((v >>> 42) & 0xFL);
 				light[idx] = (byte) (15 | (bl << 4));
+				tile.recordWrite(column, vy, true);
 				touched.set(column);
 			}
 		}
@@ -159,6 +161,8 @@ final class BakedStructure {
 						states[base + y] = y == floorVy ? top : sub;
 						light[base + y] = 0;
 					}
+					tile.recordWrite(column, groundVy + 1, false);
+					tile.recordWrite(column, floorVy, true);
 					touched.set(column);
 				}
 			}

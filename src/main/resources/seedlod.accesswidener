@@ -4,3 +4,66 @@ accessWidener v2 official
 accessible method net/minecraft/world/level/levelgen/material/MaterialRuleContext <init> (Lnet/minecraft/world/level/levelgen/material/MaterialSystem;Lnet/minecraft/world/level/levelgen/RandomState;Lnet/minecraft/world/level/levelgen/densityfunction/DensityVolume;Lnet/minecraft/world/level/levelgen/densityfunction/DensitySamplerSet;Ljava/util/function/Function;Lnet/minecraft/world/level/levelgen/WorldGenerationContext;Ljava/util/Set;)V
 accessible method net/minecraft/world/level/levelgen/material/MaterialRuleContext updateXZ (IIII)V
 accessible method net/minecraft/world/level/levelgen/material/MaterialRuleContext updateY (IIII)V
+
+# Compiled density sampler tree introspection for lazy/short-circuiting volume evaluation and fast Perlin noise.
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction$Sampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction$Sampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction$Sampler cellSizeXz ()I
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/InterpolatedFunction$Sampler cellSizeY ()I
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler minInclusive ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler maxExclusive ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler whenInRange ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$Sampler whenOutOfRange ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler minInclusive ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler maxExclusive ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler whenInRange ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/RangeChoiceFunction$ConstSampler whenOutOfRange ()F
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$Sampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$Sampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$Sampler thresholds ()[F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$Sampler samplers ()[Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$SingleThresholdSampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$SingleThresholdSampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$SingleThresholdSampler threshold ()F
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$SingleThresholdSampler ifBelow ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/IntervalSelectFunction$SingleThresholdSampler ifAbove ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible class net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction$Sampler
+accessible method net/minecraft/world/level/levelgen/densityfunction/op/BlendDensityFunction$Sampler input ()Lnet/minecraft/world/level/levelgen/densityfunction/DensitySampler;
+accessible field net/minecraft/world/level/levelgen/densityfunction/DensityBuffer values [F
+accessible class net/minecraft/world/level/levelgen/synth/NoiseStack$Layer
+accessible field net/minecraft/world/level/levelgen/synth/NoiseStack layers [Lnet/minecraft/world/level/levelgen/synth/NoiseStack$Layer;
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise perms [B
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetX D
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetY D
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetZ D
+accessible field net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise fudgeYScale D
+
+# Direct lock-free MultiNoiseBiomeSource R-tree lookup & flattening.
+accessible method net/minecraft/world/level/biome/MultiNoiseBiomeSource parameters ()Lnet/minecraft/world/level/biome/Climate$ParameterList;
+accessible field net/minecraft/world/level/biome/Climate$ParameterList index Lnet/minecraft/world/level/biome/Climate$RTree;
+accessible field net/minecraft/world/level/biome/Climate$RTree root Lnet/minecraft/world/level/biome/Climate$RTree$Node;
+accessible class net/minecraft/world/level/biome/Climate$DistanceMetric
+accessible class net/minecraft/world/level/biome/Climate$RTree$Node
+accessible class net/minecraft/world/level/biome/Climate$RTree$SubTree
+accessible class net/minecraft/world/level/biome/Climate$RTree$Leaf
+accessible method net/minecraft/world/level/biome/Climate$RTree$Node search ([JLnet/minecraft/world/level/biome/Climate$RTree$Leaf;Lnet/minecraft/world/level/biome/Climate$DistanceMetric;)Lnet/minecraft/world/level/biome/Climate$RTree$Leaf;
+accessible method net/minecraft/world/level/biome/Climate$RTree$Node distance ([J)J
+accessible field net/minecraft/world/level/biome/Climate$RTree$Node parameterSpace [Lnet/minecraft/world/level/biome/Climate$Parameter;
+accessible field net/minecraft/world/level/biome/Climate$RTree$SubTree children [Lnet/minecraft/world/level/biome/Climate$RTree$Node;
+accessible field net/minecraft/world/level/biome/Climate$RTree$Leaf value Ljava/lang/Object;
+
+# Fast Frost temperature bound check (skip warm biomes that can never freeze/snow).
+accessible class net/minecraft/world/level/biome/Biome$ClimateSettings
+accessible field net/minecraft/world/level/biome/Biome climateSettings Lnet/minecraft/world/level/biome/Biome$ClimateSettings;
+
+# Fast ShiftB (shift_z) and MaterialSystem.getSurfaceDepth Perlin + zero-alloc Xoroshiro acceleration.
+accessible class net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction$ShiftB$1
+accessible field net/minecraft/world/level/levelgen/densityfunction/generator/ShiftNoiseFunction$ShiftB$1 val$noise Lnet/minecraft/world/level/levelgen/synth/Noise;
+accessible field net/minecraft/world/level/levelgen/material/MaterialSystem surfaceNoise Lnet/minecraft/world/level/levelgen/synth/Noise;
+accessible field net/minecraft/world/level/levelgen/material/MaterialSystem noiseRandom Lnet/minecraft/world/level/levelgen/PositionalRandomFactory;
+accessible field net/minecraft/world/level/levelgen/XoroshiroRandomSource$XoroshiroPositionalRandomFactory seedLo J
+accessible field net/minecraft/world/level/levelgen/XoroshiroRandomSource$XoroshiroPositionalRandomFactory seedHi J
