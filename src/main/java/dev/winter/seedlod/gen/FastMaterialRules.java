@@ -106,13 +106,15 @@ final class FastMaterialRules {
 	private final MaterialRule root;
 	private final MaterialRuleContext context;
 	private final WorldgenView view;
+	private final boolean fastSurface;
 	private final Map<Holder<Biome>, CompiledBiome> lodCache = new IdentityHashMap<>();
 	private final Map<Holder<Biome>, CompiledBiome> fullCache = new IdentityHashMap<>();
 
-	FastMaterialRules(MaterialRule root, MaterialRuleContext context, WorldgenView view) {
+	FastMaterialRules(MaterialRule root, MaterialRuleContext context, WorldgenView view, boolean fastSurface) {
 		this.root = root;
 		this.context = context;
 		this.view = view;
+		this.fastSurface = fastSurface;
 	}
 
 	CompiledBiome forBiome(Holder<Biome> biome, boolean skipOreVeins) {
@@ -206,6 +208,8 @@ final class FastMaterialRules {
 				ConditionEvaluator vanilla = cond.compile(this.context);
 				return s -> vanilla.test();
 			}
+			// Without a FastSurfaceSampler the level comes from the vanilla context, which has to be on this column.
+			if (!this.fastSurface) needsVanilla[0] = true;
 			return s -> s.blockY >= s.minSurfaceLevel();
 		}
 		if (cond instanceof StoneDepthCondition sd && sd.secondaryDepthRange() == 0) {

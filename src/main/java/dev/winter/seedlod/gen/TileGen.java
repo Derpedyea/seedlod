@@ -119,7 +119,7 @@ public final class TileGen implements AutoCloseable {
 			view.randomState.surfaceSystem(), view.randomState, new DensityVolume(1, 1, 1, 0, 0, 0), ruleSamplers,
 			pos -> this.biomeCache.get(pos), view.genContext, null
 		);
-		this.rules = new FastMaterialRules(view.settings.materialRule().value(), this.ruleContext, view);
+		this.rules = new FastMaterialRules(view.settings.materialRule().value(), this.ruleContext, view, this.fastSurface != null);
 		this.ruleEval = new FastMaterialRules.EvalState(this.ruleContext, this.fastSurface);
 		var surfaceSys = view.randomState.surfaceSystem();
 		this.fastSurfaceNoise = FastPerlin.of(surfaceSys.surfaceNoise);
@@ -598,13 +598,13 @@ public final class TileGen implements AutoCloseable {
 		int minX = originX + half, maxX = originX + (tile.size - 1) * step + half;
 		int minZ = originZ + half, maxZ = originZ + (tile.size - 1) * step + half;
 		int minY = tile.voxelMinY * step + half, maxY = (tile.voxelMinY + tile.voxelsY - 1) * step + half;
-		int scoutXz = Math.max(this.cellXz, (SCOUT_BLOCKS / this.cellXz) * this.cellXz);
-		int scoutY = Math.max(this.cellY, (SCOUT_BLOCKS / this.cellY) * this.cellY);
+		// Every cell corner, not every SCOUT_BLOCKS: all below the band is filled solid, so a corner missed here turns the
+		// open space under the End's floating islands to rock.
 		int x0 = Math.floorDiv(minX, this.cellXz) * this.cellXz, z0 = Math.floorDiv(minZ, this.cellXz) * this.cellXz;
 		int y0 = Math.floorDiv(minY, this.cellY) * this.cellY;
-		int nx = Math.ceilDiv(maxX - x0, scoutXz) + 1, nz = Math.ceilDiv(maxZ - z0, scoutXz) + 1;
-		int ny = Math.ceilDiv(maxY - y0, scoutY) + 1;
-		DensityVolume corners = new DensityVolume(nx, ny, nz, x0, y0, z0, scoutXz, scoutY, scoutXz);
+		int nx = Math.ceilDiv(maxX - x0, this.cellXz) + 1, nz = Math.ceilDiv(maxZ - z0, this.cellXz) + 1;
+		int ny = Math.ceilDiv(maxY - y0, this.cellY) + 1;
+		DensityVolume corners = new DensityVolume(nx, ny, nz, x0, y0, z0, this.cellXz, this.cellY, this.cellXz);
 		int lowestTop = Integer.MAX_VALUE, highestSolid = Integer.MIN_VALUE;
 		try (ScopedDensityBuffer buffer = this.exactDensity.context().acquireBuffer(corners)) {
 			FastDensity.sampleForSign(this.exactDensity, buffer, corners);
@@ -620,8 +620,8 @@ public final class TileGen implements AutoCloseable {
 		}
 		if (highestSolid < 0) return null;
 		// Slack as the plain scout has: a scout step below the lowest top, and above the highest solid corner's cell.
-		int loBlock = y0 + lowestTop * scoutY - scoutY;
-		int hiBlock = y0 + highestSolid * scoutY + scoutY + this.cellY;
+		int loBlock = y0 + lowestTop * this.cellY - SCOUT_BLOCKS;
+		int hiBlock = y0 + highestSolid * this.cellY + this.cellY + SCOUT_BLOCKS;
 		int bandLo = Math.clamp(Math.floorDiv(loBlock, step) - tile.voxelMinY, 0, tile.voxelsY - 1);
 		int bandHi = Math.clamp(Math.floorDiv(hiBlock, step) - tile.voxelMinY, bandLo, tile.voxelsY - 1);
 		return new int[]{bandLo, bandHi};
@@ -665,6 +665,8 @@ public final class TileGen implements AutoCloseable {
 			boolean isSolid = y <= topVoxel && (y < solidFloor || solid[index]);
 			if (!isSolid) {
 				stoneAbove = 0;
+				// Below a gap (a cave, an overhang, the Nether's roof) the neighbours' tops no longer say what's hidden.
+				if (y < topVoxel) exposedFloor = 0;
 				if (blockY < seaLevel) {
 					if (waterHeight == Integer.MIN_VALUE) waterHeight = Math.min(seaLevel, (tile.voxelMinY + y + 1) * step);
 					states[index] = this.view.defaultFluid;

@@ -96,31 +96,29 @@ final class FastBiomes {
 	}
 
 	/**
-	 * Checks every 16 blocks vertically for a biome accepted by {@code accepts}, evaluating the 5 2D climate
+	 * Checks every 16 blocks vertically for a biome accepted by {@code accepts}, in vanilla's overworld evaluating the 2D climate
 	 * channels + offset ONCE per column instead of 24 times (for {@link StructureBaker#anyBiomeInColumn}).
 	 */
 	boolean anyBiomeInColumn(int qx, int qz, int minQy, int maxQy, int seaQy, java.util.function.Predicate<Holder<Biome>> accepts) {
+		int clampedSea = Math.clamp(seaQy, minQy, maxQy);
+		if (this.fastSurface == null) {
+			if (accepts.test(this.getNoiseBiome(qx, clampedSea, qz))) return true;
+			for (int qy = minQy; qy <= maxQy; qy += 4) {
+				if (accepts.test(this.getNoiseBiome(qx, qy, qz))) return true;
+			}
+			return false;
+		}
 		int bx = qx << 2, bz = qz << 2;
 		long qt = Climate.quantizeCoord(this.temperature.sampleValue(bx, 0, bz));
 		long qh = Climate.quantizeCoord(this.humidity.sampleValue(bx, 0, bz));
 		long qc = Climate.quantizeCoord(this.continents.sampleValue(bx, 0, bz));
 		long qe = Climate.quantizeCoord(this.erosion.sampleValue(bx, 0, bz));
 		long qw = Climate.quantizeCoord(this.weirdness.sampleValue(bx, 0, bz));
-		if (this.fastSurface != null) {
-			float off = this.depth.sampleValue(bx, 0, bz) - this.fastSurface.depthGradient(0);
-			int clampedSea = Math.clamp(seaQy, minQy, maxQy);
-			long qdSea = Climate.quantizeCoord(this.fastSurface.depthGradient(clampedSea << 2) + off);
-			if (accepts.test(this.treeCursor.lookup(qt, qh, qc, qe, qdSea, qw))) return true;
-			for (int qy = minQy; qy <= maxQy; qy += 4) {
-				long qd = Climate.quantizeCoord(this.fastSurface.depthGradient(qy << 2) + off);
-				if (accepts.test(this.treeCursor.lookup(qt, qh, qc, qe, qd, qw))) return true;
-			}
-			return false;
-		}
-		int clampedSea = Math.clamp(seaQy, minQy, maxQy);
-		if (accepts.test(this.treeCursor.lookup(qt, qh, qc, qe, Climate.quantizeCoord(this.depth.sampleValue(bx, clampedSea << 2, bz)), qw))) return true;
+		float off = this.depth.sampleValue(bx, 0, bz) - this.fastSurface.depthGradient(0);
+		long qdSea = Climate.quantizeCoord(this.fastSurface.depthGradient(clampedSea << 2) + off);
+		if (accepts.test(this.treeCursor.lookup(qt, qh, qc, qe, qdSea, qw))) return true;
 		for (int qy = minQy; qy <= maxQy; qy += 4) {
-			long qd = Climate.quantizeCoord(this.depth.sampleValue(bx, qy << 2, bz));
+			long qd = Climate.quantizeCoord(this.fastSurface.depthGradient(qy << 2) + off);
 			if (accepts.test(this.treeCursor.lookup(qt, qh, qc, qe, qd, qw))) return true;
 		}
 		return false;
@@ -226,7 +224,13 @@ final class FastBiomes {
 			return;
 		}
 
-		// Fallback path for Fingerprint (withoutTrees) and non-Overworld MultiNoise dimensions (e.g. Nether):
+		// Not vanilla's overworld (Nether, End, modded noise): a climate channel may change with height, so none is shared.
+		if (this.fastSurface == null) {
+			this.fillAtSurface(tile, top, originX, originZ, step, seaLevel);
+			return;
+		}
+
+		// Fallback path for Fingerprint (withoutTrees):
 		if (step >= 8 && ((originX + half) & 3) == 0 && ((originZ + half) & 3) == 0) {
 			DensityVolume vol2d = new DensityVolume(size, 1, size, originX + half, 0, originZ + half, step, 1, step);
 			try (ScopedDensityBuffer tBuf = this.temperature.sampleVolume(vol2d);
@@ -279,13 +283,11 @@ final class FastBiomes {
 			System.arraycopy(eBuf.values, 0, this.qEros, 0, qCount);
 			System.arraycopy(wBuf.values, 0, this.qWeird, 0, qCount);
 		}
-		if (this.fastSurface != null) {
-			// depth(x, 0, z) = depthGradient(0) + offset(x, z), so offset = depth(x, 0, z) - depthGradient(0)
-			float grad0 = this.fastSurface.depthGradient(0);
-			try (ScopedDensityBuffer d0Buf = this.depth.sampleVolume(qVol)) {
-				float[] dv = d0Buf.values;
-				for (int i = 0; i < qCount; i++) this.qOff[i] = dv[i] - grad0;
-			}
+		// depth(x, 0, z) = depthGradient(0) + offset(x, z), so offset = depth(x, 0, z) - depthGradient(0)
+		float grad0 = this.fastSurface.depthGradient(0);
+		try (ScopedDensityBuffer d0Buf = this.depth.sampleVolume(qVol)) {
+			float[] dv = d0Buf.values;
+			for (int i = 0; i < qCount; i++) this.qOff[i] = dv[i] - grad0;
 		}
 
 		// Cache resolved biome per quart (matches BiomeCache's 1-biome-per-quart-column semantics exactly!).
@@ -302,11 +304,34 @@ final class FastBiomes {
 				if (b == null) {
 					int col = x + z * size;
 					int surfaceY = (Math.max(top[col], seaLevel - 1) >> 2) << 2;
-					float d = this.fastSurface != null
-						? this.fastSurface.depthGradient(surfaceY) + this.qOff[qi]
-						: this.depth.sampleValue((minQx + qx) << 2, surfaceY, (minQz + qz) << 2);
+					float d = this.fastSurface.depthGradient(surfaceY) + this.qOff[qi];
 					b = this.lookup(this.qTemp[qi], this.qHum[qi], this.qCont[qi], this.qEros[qi], d, this.qWeird[qi]);
 					quartBiomes[qi] = b;
+				}
+				out[x + z * size] = b;
+			}
+		}
+	}
+
+	/** One biome per 4-block quart column, every climate channel read at the surface. */
+	private void fillAtSurface(Tile tile, int[] top, int originX, int originZ, int step, int seaLevel) {
+		int size = tile.size, half = step >> 1;
+		int minQx = (originX + half) >> 2, minQz = (originZ + half) >> 2;
+		int qnx = ((originX + (size - 1) * step + half) >> 2) - minQx + 1;
+		int qnz = ((originZ + (size - 1) * step + half) >> 2) - minQz + 1;
+		@SuppressWarnings("unchecked")
+		Holder<Biome>[] quartBiomes = step < 4 ? new Holder[qnx * qnz] : null;
+		Holder<Biome>[] out = tile.biomes;
+		for (int z = 0; z < size; z++) {
+			int qz = (originZ + z * step + half) >> 2;
+			for (int x = 0; x < size; x++) {
+				int qx = (originX + x * step + half) >> 2;
+				int qi = qx - minQx + (qz - minQz) * qnx;
+				Holder<Biome> b = quartBiomes == null ? null : quartBiomes[qi];
+				if (b == null) {
+					int surfaceY = Math.max(top[x + z * size], seaLevel - 1);
+					b = this.getNoiseBiome(qx, surfaceY >> 2, qz);
+					if (quartBiomes != null) quartBiomes[qi] = b;
 				}
 				out[x + z * size] = b;
 			}
