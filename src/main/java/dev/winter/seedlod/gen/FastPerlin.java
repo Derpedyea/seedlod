@@ -28,6 +28,19 @@ public final class FastPerlin {
 
 	private final Layer[] layers;
 
+	public static int simdLanes() { return PerlinRows.LANES; }
+	public static String simdBackend() {
+		return PerlinRows.LANES == 0 ? "scalar" : PerlinRows.NATIVE ? "native" : "Java Vector API";
+	}
+	public static final String VECTOR_FLAG = "--add-modules=jdk.incubator.vector";
+
+	/** Recommending a missing module would prevent a trimmed JVM from starting. */
+	public static boolean canOfferVectorFlag() {
+		return PerlinRows.ENABLED
+			&& ModuleLayer.boot().findModule("jdk.incubator.vector").isEmpty()
+			&& java.lang.module.ModuleFinder.ofSystem().find("jdk.incubator.vector").isPresent();
+	}
+
 	private static final class Layer {
 		final int[] p512;
 		final double ox, oy, oz;
@@ -242,6 +255,7 @@ public final class FastPerlin {
 			Math.max(Math.abs(minZ), Math.abs(minZ + (long) sz * stepZ))
 		) * Math.abs(xzScale) + 64.0;
 
+		PerlinRows rows = PerlinRows.LOCAL.get();
 		for (Layer l : this.layers) {
 			double f = l.freq;
 			double ox = l.ox, oz = l.oz;
@@ -256,7 +270,10 @@ public final class FastPerlin {
 			double startZ = minZ * xzScale * f;
 
 			int idx = 0;
-			if (noWrap && sy == 1) {
+			if (noWrap && sy == 1 && !rows.reference && Math.abs(stepScaledX) <= PerlinRows.MAX_STEP) {
+				rows.add(out, shiftX, shiftZ, sx, sz, startX, startZ, stepScaledX, stepScaledZ,
+					f, ox, oz, amp, p, pY0, pY1, cx, cy, cz);
+			} else if (noWrap && sy == 1) {
 				double bz = startZ;
 				for (int z = 0; z < sz; z++, bz += stepScaledZ) {
 					double bx = startX;
@@ -350,6 +367,7 @@ public final class FastPerlin {
 			Math.max(Math.abs(minZ), Math.abs(minZ + (long) sz * stepZ))
 		) * Math.abs(xzScale) + 1.0;
 
+		PerlinRows rows = PerlinRows.LOCAL.get();
 		for (Layer l : this.layers) {
 			double f = l.freq;
 			double ox = l.ox, oz = l.oz;
@@ -364,7 +382,9 @@ public final class FastPerlin {
 			double baseZ = minZ * xzScale * f;
 
 			int idx = 0;
-			if (noWrap) {
+			if (noWrap && !rows.reference && Math.abs(sX) <= PerlinRows.MAX_STEP && sx <= PerlinRows.CAPACITY) {
+				rows.grid(out, sx, sz, baseX + ox, baseZ + oz, sX, sZ, amp, p, pY0, pY1, cx, cy, cz);
+			} else if (noWrap) {
 				double bz = baseZ + oz;
 				for (int z = 0; z < sz; z++, bz += sZ) {
 					int iz = Mth.floor(bz);

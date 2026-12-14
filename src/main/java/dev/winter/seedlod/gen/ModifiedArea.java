@@ -36,6 +36,11 @@ final class ModifiedArea implements TerrainArea {
 		}
 	}
 
+	/** Borrowed until the next terrain pass on this generator. */
+	BitSet editedColumns() {
+		return this.touched;
+	}
+
 	void modify(Tile tile) {
 		if (this.modifiers.isEmpty()) return;
 		this.tile = tile;

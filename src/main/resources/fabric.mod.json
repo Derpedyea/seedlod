@@ -3,7 +3,7 @@
   "id": "seedlod",
   "version": "${version}",
   "name": "Seed LOD",
-  "description": "Builds Voxy's distant terrain from the world seed, without generating chunks.",
+  "description": "Renders distant terrain from the world seed. Includes a standalone GPU renderer and optional Voxy and Distant Horizons integrations.",
   "authors": ["derped_"],
   "license": "MIT",
   "environment": "*",
@@ -20,6 +20,6 @@
     "java": ">=25",
     "fabric-api": "*"
   },
-  "suggests": { "voxy": "*", "modmenu": "*", "cloth-config": "*" },
+  "suggests": { "voxy": "*", "distanthorizons": "*", "modmenu": "*", "cloth-config": "*" },
   "custom": { "modmenu": { "links": { "modmenu.twitter": "https://x.com/derped_" } } }
 }

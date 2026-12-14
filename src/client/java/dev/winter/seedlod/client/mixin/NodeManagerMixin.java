@@ -3,7 +3,7 @@ package dev.winter.seedlod.client.mixin;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import me.cortex.voxy.client.core.rendering.hierachical.NodeManager;
+import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 
@@ -17,7 +17,8 @@ import org.spongepowered.asm.mixin.injection.At;
  * is done. Voxy already parks a childless top-level leaf instead: one request stays open, and it's served when
  * children appear. That's what we want for ours too.
  */
-@Mixin(value = NodeManager.class, remap = false)
+@Pseudo
+@Mixin(targets = "me.cortex.voxy.client.core.rendering.hierachical.NodeManager", remap = false)
 abstract class NodeManagerMixin {
 	@WrapOperation(
 		method = "makeLeafChildRequest",

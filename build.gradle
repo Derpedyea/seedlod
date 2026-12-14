@@ -13,7 +13,20 @@ loom {
 	}
 }
 
+repositories {
+	exclusiveContent {
+		forRepository { maven { url = "https://api.modrinth.com/maven" } }
+		filter {
+			includeModule("maven.modrinth", "distanthorizons")
+			includeModule("maven.modrinth", "iris")
+		}
+	}
+}
+
 dependencies {
+	// DH 3.4.1, Minecraft 26.3. Optional at runtime, never bundled.
+	clientCompileOnly "maven.modrinth:distanthorizons:IhoXrCRh"
+	clientCompileOnly "maven.modrinth:iris:fvZhQOqk"
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
@@ -34,4 +47,9 @@ tasks.withType(JavaCompile).configureEach { it.options.release = 25 }
 java {
 	sourceCompatibility = JavaVersion.VERSION_25
 	targetCompatibility = JavaVersion.VERSION_25
+}
+
+// Optional at runtime. Keep the incubator types isolated in VectorRows.
+tasks.named('compileJava', JavaCompile) {
+	options.compilerArgs.addAll(['--add-modules', 'jdk.incubator.vector'])
 }

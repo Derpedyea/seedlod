@@ -1,0 +1,21 @@
+# Disposable seed 42 world only. A marker above the forest must survive a native rebuild.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd time set 6000
+cmd weather clear
+cmd tp @s 0 145 0 0 90
+sleep 3
+idle
+cmd fill -12 120 -12 12 120 12 minecraft:magenta_concrete
+sleep 2
+shot loaded
+cmd seedlod regen
+sleep 2
+idle
+cmd tp @s 0 455 0 0 90
+sleep 3
+idle
+status
+shot rebuilt
+sleep 1
+quit

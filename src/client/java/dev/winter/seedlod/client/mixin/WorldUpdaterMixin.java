@@ -7,7 +7,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
-import me.cortex.voxy.common.world.WorldUpdater;
+import org.spongepowered.asm.mixin.Pseudo;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -19,7 +19,8 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  * split first under the same lock we write with, and any higher LOD levels Voxy skipped on an unchanged lower level
  * are still updated so our independently generated approximations are replaced by Voxy's real mips.
  */
-@Mixin(value = WorldUpdater.class, remap = false)
+@Pseudo
+@Mixin(targets = "me.cortex.voxy.common.world.WorldUpdater", remap = false)
 abstract class WorldUpdaterMixin {
 	@Unique
 	private static final int[][] SIDES = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};

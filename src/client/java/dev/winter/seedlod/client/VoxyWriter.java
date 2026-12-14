@@ -25,6 +25,13 @@ final class VoxyWriter {
 	/** One section being built; a writer belongs to one worker thread. */
 	private final long[] data = new long[LodTree.VOXELS];
 	private final boolean[] ours = new boolean[32 * 32];
+	private boolean maskReady, allOurs;
+	private final int[] tints = new int[32 * 32];
+	private static final long[] SKY = new long[LodTree.VOXELS];
+
+	static {
+		Arrays.fill(SKY, LodTree.UNWRITTEN);
+	}
 
 	VoxyWriter(WorldEngine engine) {
 		this.engine = engine;
@@ -72,58 +79,70 @@ final class VoxyWriter {
 			Math.floorDiv(tile.voxelMinY + tile.voxelsY - 1, 32),
 			Math.floorDiv(tile.voxelMinY + maxSolidY, 32) + SKY_SECTIONS
 		);
-		long[] data = this.data;
+		this.maskReady = false;
+		for (int col = 0; col < this.tints.length; col++) this.tints[col] = this.biomeId(tile.tints[col]);
+		int rockTop = tile.sharedRockTop();
+		int rockCount = -1;
 		int highestSolid = Integer.MIN_VALUE;
 		for (int sy = minSection; sy <= maxSection; sy++) {
-			boolean blocks = this.build(tile, sy, maxSolidY, data);
-			if (blocks) highestSolid = sy;
+			int base = sy * 32 - tile.voxelMinY;
+			long[] data = this.data;
+			int count;
+			if (base > maxSolidY) {
+				data = SKY;
+				count = 0;
+			} else if (base >= 0 && base + 31 <= rockTop) {
+				// Contiguous deep sections have identical contents, including their column tints.
+				if (rockCount < 0) rockCount = this.buildRock(tile.states[0], data);
+				count = rockCount;
+			} else {
+				count = this.build(tile, base, maxSolidY, data);
+			}
+			if (count > 0) highestSolid = sy;
 			else if (highestSolid == Integer.MIN_VALUE || sy > highestSolid + SKY_SECTIONS) continue;
-			this.place(tile.lvl, tile.tileX, sy, tile.tileZ, data);
+			this.place(tile.lvl, tile.tileX, sy, tile.tileZ, data, count);
 		}
 	}
 
-	/** Fills {@code out} with one section of the tile. Returns false when it's all air (nothing to draw). */
-	private boolean build(Tile tile, int sy, int maxSolidY, long[] out) {
-		int baseY = sy * 32 - tile.voxelMinY;
-		if (baseY > maxSolidY || baseY >= tile.voxelsY) {
-			Arrays.fill(out, LodTree.UNWRITTEN);
-			return false;
-		}
-		boolean any = false;
-		BlockState[] states = tile.states;
-		byte[] light = tile.light;
-		Holder<Biome>[] tints = tile.tints;
-		int voxelsY = tile.voxelsY;
-		for (int z = 0; z < 32; z++) {
-			int zRow = z * 32;
-			int zOutBase = z << 5;
-			for (int x = 0; x < 32; x++) {
-				int col = x + zRow;
-				int biome = this.biomeId(tints[col]);
-				int colBase = col * voxelsY;
-				int xzOut = x | zOutBase;
-				for (int ly = 0; ly < 32; ly++) {
-					int y = baseY + ly;
-					long id;
-					if (y < 0) {
-						id = Mapper.airWithLight(0);
-					} else if (y > maxSolidY) {
-						id = LodTree.UNWRITTEN;
-					} else {
-						int i = colBase + y;
-						BlockState state = states[i];
-						if (state == null) {
-							id = Mapper.airWithLight(light[i]);
-						} else {
-							id = Mapper.composeMappingId(light[i], this.blockId(state), biome);
-							any = true;
-						}
-					}
-					out[xzOut | (ly << 10)] = id;
+	private int buildRock(BlockState rock, long[] out) {
+		int id = this.blockId(rock);
+		for (int col = 0; col < 1024; col++) out[col] = Mapper.composeMappingId((byte) 0, id, this.tints[col]);
+		for (int n = 1024; n < out.length; n *= 2) System.arraycopy(out, 0, out, n, n);
+		return Mapper.isNotAirInt(out[0]) * out.length;
+	}
+
+	/** Transpose the tile's vertical columns into Voxy's XZY layout, counting blocks for level zero. */
+	private int build(Tile tile, int baseY, int maxSolidY, long[] out) {
+		int from = Math.max(0, -baseY), to = Math.min(32, maxSolidY - baseY + 1);
+		if (from > 0) Arrays.fill(out, 0, from * 1024, Mapper.airWithLight(0));
+		if (to < 32) Arrays.fill(out, to * 1024, out.length, LodTree.UNWRITTEN);
+		int count = 0;
+		for (int col = 0; col < 1024; col++) {
+			int biome = this.tints[col];
+			int src = col * tile.voxelsY + baseY;
+			for (int ly = from; ly < to; ly++) {
+				int i = src + ly;
+				BlockState state = tile.states[i];
+				long id;
+				if (state == null) {
+					id = Mapper.airWithLight(tile.light[i]);
+				} else {
+					id = Mapper.composeMappingId(tile.light[i], this.blockId(state), biome);
+					count += Mapper.isNotAirInt(id);
 				}
+				out[col + (ly << 10)] = id;
 			}
 		}
-		return any;
+		return count;
+	}
+
+	/** The column lock excludes real inserts for the whole tile. Legacy worlds still need a per-section sky check. */
+	private boolean ownsSection(int lvl, int x, int z, long[] raw) {
+		if (!this.maskReady) {
+			this.maskReady = this.real.complete;
+			this.allOurs = this.real.fillOurColumns(lvl, x, z, raw, this.ours);
+		}
+		return this.allOurs;
 	}
 
 	/**
@@ -132,21 +151,24 @@ final class VoxyWriter {
 	 * has children also gets upsampled children for missing octants that have blocks in our columns, so it can't show
 	 * holes up close.
 	 */
-	private void place(int lvl, int x, int y, int z, long[] data) {
+	private void place(int lvl, int x, int y, int z, long[] data, int count) {
 		if (lvl == 0) {
-			this.placeLevel0(x, y, z, data);
+			this.placeLevel0(x, y, z, data, count);
 			return;
 		}
 		WorldSection section = this.engine.acquire(lvl, x, y, z);
 		try {
 			long[] raw = section._unsafeGetRawDataArray();
 			byte children = section.getNonEmptyChildren();
-			boolean[] ours = LodTree.ourColumns(this.real, lvl, x, z, raw, this.ours);
-			if (children == 0) {
-				boolean changed = false;
-				boolean hasOursBlocks = false;
+			boolean changed = false;
+			boolean hasOursBlocks = false;
+			if (this.ownsSection(lvl, x, z, raw)) {
+				hasOursBlocks = count > 0;
+				changed = !Arrays.equals(raw, data);
+				if (changed) System.arraycopy(data, 0, raw, 0, data.length);
+			} else {
 				for (int i = 0; i < LodTree.VOXELS; i++) {
-					if (!ours[i & 1023]) continue;
+					if (!this.ours[i & 1023]) continue;
 					long next = data[i];
 					if (!Mapper.isAir(next)) hasOursBlocks = true;
 					if (raw[i] != next) {
@@ -154,21 +176,12 @@ final class VoxyWriter {
 						changed = true;
 					}
 				}
-				if (changed) this.engine.markDirty(section, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0b111111);
-				// Sky only lights its neighbours; as a child it would just be an empty node to visit.
+			}
+			if (changed) this.engine.markDirty(section, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0b111111);
+			if (children == 0) {
 				if (hasOursBlocks) this.linkToParents(section);
 				return;
 			}
-			boolean changed = false;
-			for (int i = 0; i < LodTree.VOXELS; i++) {
-				if (!ours[i & 1023]) continue;
-				long next = data[i];
-				if (raw[i] != next) {
-					raw[i] = next;
-					changed = true;
-				}
-			}
-			if (changed) this.engine.markDirty(section, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0b111111);
 			int missing = ~children & 0xFF;
 			LodTree.fillOctants(this.engine, this.real, section, data, missing);
 			if (lvl == 1) LodTree.patchLevel0Children(this.engine, this.real, section, data, children);
@@ -178,21 +191,26 @@ final class VoxyWriter {
 	}
 
 	/** Level 0 is where real chunks live; we replace what's ours and leave real terrain alone. */
-	private void placeLevel0(int x, int y, int z, long[] data) {
+	private void placeLevel0(int x, int y, int z, long[] data, int count) {
 		WorldSection section = this.engine.acquire(0, x, y, z);
 		try {
 			long[] raw = section._unsafeGetRawDataArray();
-			boolean[] ours = LodTree.ourColumns(this.real, 0, x, z, raw, this.ours);
 			int delta = 0;
-			boolean changed = false;
-			for (int i = 0; i < LodTree.VOXELS; i++) {
-				long old = raw[i];
-				if (!ours[i & 1023] || old == data[i]) continue;
-				raw[i] = data[i];
-				delta += Mapper.isNotAirInt(data[i]) - Mapper.isNotAirInt(old);
-				changed = true;
+			if (this.ownsSection(0, x, z, raw)) {
+				if (Arrays.equals(raw, data)) return;
+				System.arraycopy(data, 0, raw, 0, data.length);
+				delta = count - section.getNonEmptyBlockCount();
+			} else {
+				boolean changed = false;
+				for (int i = 0; i < LodTree.VOXELS; i++) {
+					long old = raw[i];
+					if (!this.ours[i & 1023] || old == data[i]) continue;
+					raw[i] = data[i];
+					delta += Mapper.isNotAirInt(data[i]) - Mapper.isNotAirInt(old);
+					changed = true;
+				}
+				if (!changed) return;
 			}
-			if (!changed) return;
 			section.addNonEmptyBlockCount(delta);
 			boolean stateChanged = section.updateLvl0State();
 			this.engine.markDirty(section, WorldEngine.UPDATE_TYPE_BLOCK_BIT | (stateChanged ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0b111111);

@@ -110,6 +110,51 @@ public final class Tile {
 		return this.maxSolidY;
 	}
 
+	/** Upper bound on the highest non-air voxel in a column, or -1 when empty. */
+	public int columnTop(int column) {
+		return this.colTop[column];
+	}
+
+	/** Highest index of the uniform solid interior. A negative value means no known interior. */
+	public int columnRockTop(int column) {
+		return this.rockTop[column];
+	}
+
+	/** Contiguous runs in descending order. Y bounds are absolute blocks, top exclusive. */
+	@FunctionalInterface
+	public interface RunConsumer {
+		void accept(int bottom, int top, @Nullable BlockState state, int light);
+	}
+
+	/** Stream a column directly into a renderer. Skip the known uniform sky and rock interiors. */
+	public void forEachRun(int column, RunConsumer sink) {
+		int base = column * this.voxelsY;
+		int end = this.voxelsY;
+		int sky = this.colTop[column] + 1;
+		int rock = this.rockTop[column];
+		while (end > 0) {
+			int y = end - 1;
+			BlockState state = this.states[base + y];
+			byte light = this.light[base + y];
+			if (y >= sky) y = sky;
+			while (y > 0 && this.states[base + y - 1] == state && this.light[base + y - 1] == light) {
+				if (--y <= rock) {
+					y = 0;
+					break;
+				}
+			}
+			sink.accept((this.voxelMinY + y) << this.lvl, (this.voxelMinY + end) << this.lvl, state, light & 255);
+			end = y;
+		}
+	}
+
+	/** All columns through this Y are the same unlit default block, even after decoration. */
+	public int sharedRockTop() {
+		int y = this.voxelsY - 1;
+		for (int top : this.rockTop) y = Math.min(y, top);
+		return y;
+	}
+
 	/** Records a post-terrain write at {@code (col, vy)}, maintaining {@code maxSolidY}, {@code colTop}, and {@code rockTop}. */
 	void recordWrite(int col, int vy, boolean nonAir) {
 		if (vy <= this.rockTop[col]) this.rockTop[col] = vy - 1;

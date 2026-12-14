@@ -1,0 +1,35 @@
+# Seed 42. A vertical flight tests the handoff between chunk sections and LODs.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd gamerule minecraft:send_command_feedback false
+cmd time set 3500
+cmd weather clear
+cmd tp @s 0 148 0 0 90
+sleep 3
+idle
+sleep 2
+record 100
+flight 5 0 315 0 0
+sleep 1
+shot forestHigh
+cmd tp @s 656 495 -500 0 90
+sleep 3
+idle
+sleep 1
+shot waterHigh
+cmd tp @s 656 139 -500 0 17
+sleep 2
+shot meadow
+cmd tp @s -1860 184 1560 43 4
+sleep 3
+idle
+sleep 2
+status
+shot peaks
+cmd tp @s -2080 166 1780 40 13
+sleep 3
+idle
+sleep 1
+shot treeline
+sleep 1
+quit

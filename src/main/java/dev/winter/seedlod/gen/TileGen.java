@@ -26,6 +26,8 @@ import org.jspecify.annotations.Nullable;
  * running its material rules on the surface. One per thread: it owns sampler caches and a compiled rule.
  */
 public final class TileGen implements AutoCloseable {
+	public enum DistantMode { FULL, FAST, FASTEST }
+
 	/**
 	 * Rules only decide the blocks this close to a surface; deeper solid voxels are the default block. Vanilla's
 	 * soil layers reach about this deep, and anything below is out of sight from afar.
@@ -58,6 +60,7 @@ public final class TileGen implements AutoCloseable {
 	private final StructureBaker structures;
 	private final Frost frost;
 	private final ModifiedArea modified;
+	private DistantMode distantMode = DistantMode.FULL;
 	private boolean plantTrees = true;
 	private boolean placeStructures = true;
 	/**
@@ -146,6 +149,32 @@ public final class TileGen implements AutoCloseable {
 		return this;
 	}
 
+	/** Opt-in only for display generation, never used by Fingerprint. */
+	public TileGen withGpu(boolean enabled) {
+		if (this.fastSurface != null) {
+			if (enabled) this.fastSurface.enableGpu(false);
+			else this.fastSurface.closeGpu();
+		}
+		return this;
+	}
+
+	/** Display only. Keep near terrain and the network fingerprint on the full quality path. */
+	public TileGen withDistantMode(DistantMode mode) {
+		this.distantMode = mode;
+		if (this.fastSurface != null) this.fastSurface.fastDistant = mode != DistantMode.FULL;
+		return this;
+	}
+
+	TileGen benchmarkGpu() {
+		if (this.fastSurface != null) this.fastSurface.enableGpu(true);
+		return this;
+	}
+
+	/** Number of grids actually returned by the GPU, excluding unsupported dimensions and CPU fallbacks. */
+	public long gpuGrids() {
+		return this.fastSurface == null ? 0 : this.fastSurface.gpuGrids;
+	}
+
 	/** Whether to place surface structures into generated tiles. */
 	public TileGen withStructures(boolean enabled) {
 		this.placeStructures = enabled;
@@ -222,14 +251,23 @@ public final class TileGen implements AutoCloseable {
 		return this.generate(lvl, tileX, tileZ, 0);
 	}
 
+	private boolean simplifyDecoration() {
+		return this.distantMode == DistantMode.FASTEST && this.fastSurface != null && this.plantTrees;
+	}
+
+	private void decorate(Tile tile) {
+		int lvl = tile.lvl;
+		if (this.plantTrees) this.planter.plant(tile, tile.voxelX << lvl, tile.voxelZ << lvl, 1 << lvl);
+		if (this.placeStructures && (lvl <= RealTrees.MAX_LEVEL || !this.simplifyDecoration())) this.structures.place(tile);
+		if (this.plantTrees) this.frost.apply(tile);
+	}
+
 	private Tile generate(int lvl, int tileX, int tileZ, int slot) {
 		WorldgenView previous = Hooks.enter(this.view);
 		try {
 			Tile tile = this.terrain(lvl, tileX * Tile.SIZE, tileZ * Tile.SIZE, Tile.SIZE, this.spareTiles[lvl][slot]);
 			this.spareTiles[lvl][slot] = tile;
-			if (this.plantTrees) this.planter.plant(tile, tile.voxelX << lvl, tile.voxelZ << lvl, 1 << lvl);
-			if (this.placeStructures) this.structures.place(tile);
-			if (this.plantTrees) this.frost.apply(tile);
+			this.decorate(tile);
 			return tile;
 		} finally {
 			Hooks.exit(previous);
@@ -237,27 +275,44 @@ public final class TileGen implements AutoCloseable {
 	}
 
 	/**
-	 * The 2x2 tiles of a group (they're written together). Up to {@link RealTrees#MAX_LEVEL} the group is generated
+	 * The 2x2 tiles of a group. By default up to {@link RealTrees#MAX_LEVEL} the group is generated
 	 * with a margin wide enough for trees standing just outside to reach in, and grows vanilla's own trees.
 	 */
 	public Tile[] generateGroup(int lvl, int groupX, int groupZ) {
 		Tile[] group = new Tile[4];
-		if (lvl > RealTrees.MAX_LEVEL || !this.plantTrees) {
+		boolean canopy = lvl > RealTrees.MAX_LEVEL || (lvl == RealTrees.MAX_LEVEL && this.simplifyDecoration());
+		boolean batchCanopy = this.distantMode != DistantMode.FULL && this.fastSurface != null;
+		if (!this.plantTrees || (canopy && !batchCanopy)) {
 			for (int i = 0; i < 4; i++) group[i] = this.generate(lvl, groupX * 2 + (i & 1), groupZ * 2 + (i >> 1), i);
 			return group;
 		}
 		WorldgenView previous = Hooks.enter(this.view);
 		try {
-			int margin = RealTrees.MARGIN >> lvl;
-			Tile area = this.spareArea[lvl] = this.terrain(lvl, groupX * 2 * Tile.SIZE - margin, groupZ * 2 * Tile.SIZE - margin, 2 * Tile.SIZE + 2 * margin, this.spareArea[lvl]);
-			boolean hadStructures = this.placeStructures && this.structures.place(area);
-			this.realTrees.plant(area, this.topVoxel, hadStructures);
-			this.frost.apply(area);
-			for (int i = 0; i < 4; i++) group[i] = this.spareTiles[lvl][i] = area.cut(groupX * 2 + (i & 1), groupZ * 2 + (i >> 1), this.spareTiles[lvl][i]);
+			// One density dispatch per group. Vanilla trees need a margin and access to the whole
+			// area. The far canopy algorithm operates on individual 32x32 tiles after the cut.
+			int margin = canopy ? 0 : RealTrees.MARGIN >> lvl;
+			int size = 2 * Tile.SIZE;
+			Tile area = this.spareArea[lvl] = this.terrain(lvl, groupX * size - margin, groupZ * size - margin,
+				size + 2 * margin, this.spareArea[lvl]);
+			if (!canopy) {
+				boolean hadStructures = this.placeStructures && this.structures.place(area);
+				this.realTrees.plant(area, this.topVoxel, hadStructures, this.modified.editedColumns());
+				this.frost.apply(area);
+			}
+			for (int i = 0; i < 4; i++) {
+				group[i] = this.spareTiles[lvl][i] = area.cut(groupX * 2 + (i & 1), groupZ * 2 + (i >> 1), this.spareTiles[lvl][i]);
+				if (canopy) this.decorate(group[i]);
+			}
 			return group;
 		} finally {
 			Hooks.exit(previous);
 		}
+	}
+
+	private void sampleSurfaceNoise(int originX, int originZ, int step, int size) {
+		if (this.fastSurfaceNoise == null || !this.hasXoroSurfaceRnd) return;
+		if (this.surfaceNoiseGrid.length < size * size) this.surfaceNoiseGrid = new float[size * size];
+		this.fastSurfaceNoise.sampleAtY0Grid(this.surfaceNoiseGrid, originX + (step >> 1), originZ + (step >> 1), step, step, size, size, 1.0);
 	}
 
 	private Tile terrain(int lvl, int voxelX, int voxelZ, int size, @Nullable Tile spare) {
@@ -284,12 +339,18 @@ public final class TileGen implements AutoCloseable {
 		boolean useFastSurface = this.fastSurface != null && this.plantTrees;
 		int bandLo = 0;
 		if (useFastSurface) {
-			this.fastSurface.sampleSolid(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, RULE_DEPTH_BLOCKS);
+			this.fastSurface.sampleSolid(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, RULE_DEPTH_BLOCKS, () -> {
+				this.sampleSurfaceNoise(originX, originZ, step, size);
+				if (this.fastBiomes != null && (this.fastSurface.hasTileGrid() || this.fastSurface.cachedGridStep() == 4)) {
+					this.fastBiomes.sampleGrid(this.fastSurface.cachedVol2d());
+				}
+			});
 			for (int col = 0; col < size * size; col++) {
 				int y = topVoxel[col];
 				top[col] = y < 0 ? this.view.minY : (voxelMinY + y) * step + step - 1;
 			}
 		} else {
+			this.sampleSurfaceNoise(originX, originZ, step, size);
 			Arrays.fill(solid, 0, size * size * voxelsY, false);
 			bandLo = this.sampleSolid(tile, solid, originX, originZ, step);
 			for (int z = 0; z < size; z++) {
@@ -354,12 +415,7 @@ public final class TileGen implements AutoCloseable {
 		// Pass 3: run biome-specialized inline-compiled material rules and fill columns.
 		boolean skipOreVeins = this.plantTrees;
 		boolean cullHidden = this.plantTrees && step <= 2;
-		int cols = size * size;
 		boolean hasBatchSurface = this.fastSurfaceNoise != null && this.hasXoroSurfaceRnd;
-		if (hasBatchSurface) {
-			if (this.surfaceNoiseGrid.length < cols) this.surfaceNoiseGrid = new float[cols];
-			this.fastSurfaceNoise.sampleAtY0Grid(this.surfaceNoiseGrid, originX + half, originZ + half, step, step, size, size, 1.0);
-		}
 		float[] sNoiseGrid = this.surfaceNoiseGrid;
 		long sLo = this.surfaceSeedLo, sHi = this.surfaceSeedHi;
 		FastMaterialRules.EvalState evalState = this.ruleEval;
@@ -720,6 +776,7 @@ public final class TileGen implements AutoCloseable {
 
 	@Override
 	public void close() {
+		if (this.fastSurface != null) this.fastSurface.closeGpu();
 		this.view.randomState.releaseDensityBufferPool(this.bufferPool);
 	}
 

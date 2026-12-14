@@ -16,14 +16,15 @@ public final class SeedLodConfig {
 	static final int MAX_LEVEL = 4;
 
 	public boolean enabled = true;
+	public int nativeDistance = 128;
 	/** 0 picks half the cores, minus one for the game. */
 	public int threads = 0;
-	/**
-	 * Scales how far each finer level reaches. 1 generates the detail Voxy will actually draw at your window size and
-	 * field of view; lower is faster to fill and coarser up close.
-	 */
+	/** Optional OpenCL acceleration. The GPU can also be busy drawing the game. */
+	public boolean gpuTerrain = false;
+	public TileGen.DistantMode distantMode = TileGen.DistantMode.FULL;
+	/** Smaller values reduce the distance covered by finer terrain levels. */
 	public double detail = 1.0;
-	/** Finest level generated: 0 is one block per voxel, as close up as Voxy draws. */
+	/** Finest level generated: 0 is one block per voxel. */
 	public int finestLevel = 0;
 	/** Blocks grass, leaf and water colours are dithered across biome borders; 0 keeps hard edges. */
 	public int biomeBlend = TileGen.DEFAULT_BIOME_BLEND;
@@ -51,6 +52,8 @@ public final class SeedLodConfig {
 	}
 
 	private void clamp() {
+		if (this.distantMode == null) this.distantMode = TileGen.DistantMode.FULL;
+		this.nativeDistance = Math.clamp(this.nativeDistance, 32, 256);
 		this.threads = Math.max(0, this.threads);
 		this.detail = Double.isNaN(this.detail) ? 1.0 : Math.clamp(this.detail, MIN_DETAIL, MAX_DETAIL);
 		this.finestLevel = Math.clamp(this.finestLevel, 0, MAX_LEVEL);
@@ -60,7 +63,10 @@ public final class SeedLodConfig {
 	SeedLodConfig copy() {
 		SeedLodConfig c = new SeedLodConfig();
 		c.enabled = this.enabled;
+		c.nativeDistance = this.nativeDistance;
 		c.threads = this.threads;
+		c.gpuTerrain = this.gpuTerrain;
+		c.distantMode = this.distantMode;
 		c.detail = this.detail;
 		c.finestLevel = this.finestLevel;
 		c.biomeBlend = this.biomeBlend;

@@ -1,0 +1,41 @@
+# Seed 42, 70 degree FOV, vanilla 8 chunks, LOD 128 chunks, clear morning.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd time set 3500
+cmd weather clear
+cmd tp @s 0 178 0 65 22
+sleep 3
+idle
+sleep 5
+status
+lods
+frames 6
+shot forest
+sleep 1
+cmd tp @s 656 105 -500 0 12
+sleep 3
+idle
+sleep 5
+status
+lods
+frames 6
+shot village
+sleep 1
+cmd tp @s 656 88 -470 12 4
+sleep 3
+idle
+sleep 4
+status
+lods
+frames 6
+shot shore
+sleep 1
+cmd tp @s 0 178 0 65 22
+sleep 3
+idle
+sleep 5
+status
+flight 6 -110 0 45 38
+shot flight
+sleep 1
+quit

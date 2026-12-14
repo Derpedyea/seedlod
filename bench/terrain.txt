@@ -1,0 +1,34 @@
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd gamerule minecraft:send_command_feedback false
+cmd time set 3500
+cmd weather clear
+cmd tp @s 0 178 0 65 22
+sleep 3
+idle
+sleep 4
+status
+frames 6
+shot forest
+cmd tp @s 0 455 0 0 90
+sleep 2
+idle
+status
+frames 5
+shot above
+cmd tp @s 656 132 -500 0 18
+sleep 3
+idle
+sleep 3
+status
+frames 6
+shot meadow
+cmd tp @s -1930 173 1940 16 8
+sleep 3
+idle
+sleep 2
+status
+frames 5
+shot peak
+sleep 1
+quit

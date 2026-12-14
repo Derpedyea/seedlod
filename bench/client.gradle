@@ -1,0 +1,16 @@
+// Let Loom resolve its platform-specific launch arguments without opening the dev profile.
+allprojects {
+    afterEvaluate {
+        tasks.named('runClient') {
+            doFirst {
+                def output = project.layout.buildDirectory.file('bench/launch.json').get().asFile
+                output.parentFile.mkdirs()
+                output.text = groovy.json.JsonOutput.toJson([
+                    jvm: allJvmArgs, cp: classpath.files.collect { it.absolutePath },
+                    main: mainClass.get(), args: args
+                ])
+                throw new StopExecutionException()
+            }
+        }
+    }
+}
