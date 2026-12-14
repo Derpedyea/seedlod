@@ -3,16 +3,15 @@ package dev.winter.seedlod.gen;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -22,6 +21,8 @@ import net.minecraft.world.level.levelgen.structure.placement.ConcentricRingsStr
 import net.minecraft.world.level.levelgen.structure.placement.DimensionOriginStructurePlacement;
 import net.minecraft.world.level.levelgen.structure.placement.RandomSpreadStructurePlacement;
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate;
+import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplate.JigsawBlockInfo;
 import net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager;
 import org.jspecify.annotations.Nullable;
 
@@ -69,6 +70,15 @@ public final class Structures {
 	private final ConcurrentHashMap<Long, BakedStructure> fullCache = new ConcurrentHashMap<>(MAX_FULL_CACHE + 16);
 	/** Lock-free cache of coarse-only (levels 3..4) structures and {@link BakedStructure#EMPTY} misses. */
 	private final ConcurrentHashMap<Long, BakedStructure> coarseCache = new ConcurrentHashMap<>(2048);
+
+	private record RotationKey(StructureTemplate template, Rotation rotation) {}
+	private final ConcurrentHashMap<RotationKey, List<JigsawBlockInfo>> connectors = new ConcurrentHashMap<>();
+
+	/** Per world, keyed by the resolved template so a replacement after a reload gets a fresh entry. */
+	public List<JigsawBlockInfo> connectors(StructureTemplate template, Rotation rotation, Supplier<List<JigsawBlockInfo>> load) {
+		var key = new RotationKey(template, rotation);
+		return new ArrayList<>(this.connectors.computeIfAbsent(key, k -> List.copyOf(load.get())));
+	}
 
 	public Structures(ChunkGeneratorStructureState state, StructureTemplateManager templates) {
 		this.state = state;

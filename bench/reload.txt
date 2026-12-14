@@ -1,0 +1,20 @@
+# Exercise pack destruction and recreation with already uploaded terrain.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd time set 3500
+cmd weather clear
+cmd tp @s 656 102 -508 0 10
+sleep 3
+idle
+sleep 2
+status
+shot first
+sleep 1
+reloadIris
+sleep 3
+idle
+sleep 2
+status
+shot reloaded
+sleep 1
+quit

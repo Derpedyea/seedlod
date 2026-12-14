@@ -55,7 +55,7 @@ public final class BiomeFeatures {
 		this.anyFreezes = anyFreeze;
 	}
 
-	List<HolderSet<PlacedFeature>> of(Holder<Biome> biome) {
+	public List<HolderSet<PlacedFeature>> of(Holder<Biome> biome) {
 		return this.lists.apply(biome);
 	}
 

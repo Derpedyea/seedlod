@@ -1,0 +1,42 @@
+# Seed 42. Hold position and change Minecraft's live video options.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd gamerule minecraft:send_command_feedback false
+cmd time set 6000
+cmd weather clear
+cmd tp @s 0 135 0 65 13
+sleep 3
+idle
+sleep 2
+status
+shot fancy
+graphics off fancy
+sleep 2
+idle
+status
+shot flat
+graphics on fast
+sleep 2
+idle
+sleep 1
+status
+shot fast
+graphics on fancy
+sleep 2
+idle
+sleep 1
+status
+shot restored
+cmd time set 18000
+sleep 2
+shot midnight
+cmd effect give @s minecraft:night_vision 100 0 true
+sleep 2
+shot nightVision
+cmd effect clear @s
+cmd time set 3500
+sleep 2
+record 80
+flight 4 -65 -16 36 27
+sleep 1
+quit

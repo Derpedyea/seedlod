@@ -1,0 +1,43 @@
+// Portable kernel checks and the headless Minecraft benchmark launch arguments.
+allprojects {
+    afterEvaluate {
+        def output = layout.buildDirectory.dir('bench/simd-test')
+        def compileChecks = tasks.register('compileSimdChecks', JavaCompile) {
+            dependsOn 'classes'
+            source = files('bench/SimdTest.java')
+            classpath = sourceSets.main.output
+            destinationDirectory = output
+        }
+        def scalar = tasks.register('checkScalar', JavaExec) {
+            dependsOn compileChecks
+            classpath = files(output) + sourceSets.main.output
+            mainClass = 'dev.winter.seedlod.gen.SimdTest'
+            jvmArgs '-Dseedlod.simd=false'
+            args 'scalar'
+        }
+        def vectorApi = tasks.register('checkVectorApi', JavaExec) {
+            dependsOn scalar
+            classpath = files(output) + sourceSets.main.output
+            mainClass = 'dev.winter.seedlod.gen.SimdTest'
+            jvmArgs '--add-modules=jdk.incubator.vector'
+            args 'vector'
+        }
+        tasks.register('checkSimd', JavaExec) {
+            dependsOn vectorApi
+            classpath = files(output) + sourceSets.main.output
+            mainClass = 'dev.winter.seedlod.gen.SimdTest'
+            args 'native'
+        }
+        tasks.named('runServer') {
+            doFirst {
+                def argfile = project.layout.buildDirectory.file('bench/simd.args').get().asFile
+                argfile.parentFile.mkdirs()
+                def launch = allJvmArgs.findAll { !it.startsWith('@') && !it.startsWith('-Xmx') }
+                launch += ['-Xmx4g', '-Dseedlod.debug=true',
+                           '-Dseedlod.compareSimd=true', '-classpath', classpath.asPath, mainClass.get()]
+                argfile.text = launch.collect { '"' + it.replace('\\', '\\\\').replace('"', '\\"') + '"' }.join('\n')
+                throw new StopExecutionException()
+            }
+        }
+    }
+}

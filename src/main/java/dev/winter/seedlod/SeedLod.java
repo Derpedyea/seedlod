@@ -4,6 +4,7 @@ import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.google.gson.JsonElement;
 import com.mojang.serialization.JsonOps;
 import dev.winter.seedlod.gen.Bench;
+import dev.winter.seedlod.gen.FastPerlin;
 import net.minecraft.core.registries.Registries;
 import dev.winter.seedlod.gen.Fingerprint;
 import dev.winter.seedlod.net.SeedPayload;
@@ -39,6 +40,12 @@ public final class SeedLod implements ModInitializer {
 
 	@Override
 	public void onInitialize() {
+		int lanes = FastPerlin.simdLanes();
+		if (lanes > 0) LOG.info("Seed LOD CPU noise using {}-lane SIMD ({})", lanes, FastPerlin.simdBackend());
+		else if (FastPerlin.canOfferVectorFlag()) LOG.warn(
+			"Seed LOD SIMD unavailable. Add {} to your launcher's Java arguments and restart. Using scalar batches.",
+			FastPerlin.VECTOR_FLAG);
+		else LOG.info("Seed LOD CPU noise using scalar batches");
 		PayloadTypeRegistry.clientboundPlay().register(SeedPayload.TYPE, SeedPayload.CODEC);
 		ServerLifecycleEvents.SERVER_STARTED.register(server -> {
 			if (server.isDedicatedServer()) payload = CompletableFuture.supplyAsync(() -> buildPayload(server));

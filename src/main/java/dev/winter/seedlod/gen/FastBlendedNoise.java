@@ -30,18 +30,18 @@ final class FastBlendedNoise {
 	private static final float[] GY = {1, 1, -1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 1, -1, 1, -1};
 	private static final float[] GZ = {0, 0, 0, 0, 1, 1, -1, -1, 1, 1, -1, -1, 0, 1, 0, -1};
 
-	private final Octave[] mainOctaves;
-	private final Octave[] minOctaves;
-	private final Octave[] maxOctaves;
-	private final float[] mainRem;
-	private final float[] limitRem;
+	final Octave[] mainOctaves;
+	final Octave[] minOctaves;
+	final Octave[] maxOctaves;
+	final float[] mainRem;
+	final float[] limitRem;
 	final float maxAbsValue;
 
 	// Column-hoisted state (per-thread, updated lazily per octave when colStamp advances).
 	private int colBx, colBz;
 	private int colStamp;
 
-	private static final class Octave {
+	static final class Octave {
 		final int[] p512;
 		final double ox, oy, oz;
 		final double xzFreq, yFreq;
@@ -66,6 +66,13 @@ final class FastBlendedNoise {
 			this.smeared = smeared;
 			this.fudgeYScale = fudgeYScale;
 			this.invFudgeYScale = smeared ? 1.0 / fudgeYScale : 0.0;
+		}
+
+		float deltaY(double sy, double dy) {
+			if (!this.smeared) return (float) dy;
+			double min = (sy >= 0.0 && sy < dy) ? sy : dy;
+			double fudge = Math.floor(min * this.invFudgeYScale + SHIFT_UP_EPSILON) * this.fudgeYScale;
+			return (float) (dy - fudge);
 		}
 	}
 
@@ -276,7 +283,7 @@ final class FastBlendedNoise {
 		return minSum + alpha * (maxSum - minSum);
 	}
 
-	private static double wrap(double v) {
+	static double wrap(double v) {
 		if (v >= -HALF_ROUND_OFF && v < HALF_ROUND_OFF) return v;
 		return v - Math.floor(v / ROUND_OFF + 0.5) * ROUND_OFF;
 	}
@@ -306,14 +313,7 @@ final class FastBlendedNoise {
 		int iy = Mth.floor(wy);
 		double dyD = wy - iy;
 		float fadeY = (float) dyD;
-		float dy;
-		if (o.smeared) {
-			double min = (sy >= 0.0 && sy < dyD) ? sy : dyD;
-			double fudge = Math.floor(min * o.invFudgeYScale + SHIFT_UP_EPSILON) * o.fudgeYScale;
-			dy = (float) (dyD - fudge);
-		} else {
-			dy = fadeY;
-		}
+		float dy = o.deltaY(sy, dyD);
 		float dy1 = dy - 1.0F;
 
 		int my = iy & 255, mz = o.mz;

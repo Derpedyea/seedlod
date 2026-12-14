@@ -1,0 +1,17 @@
+// Compile regression checks against the client classes without launching the game.
+allprojects {
+    afterEvaluate {
+        def output = layout.buildDirectory.dir('bench/mesh')
+        def compileChecks = tasks.register('compileMeshChecks', JavaCompile) {
+            dependsOn 'clientClasses'
+            source = files('bench/FaceRunsTest.java')
+            classpath = sourceSets.client.output + sourceSets.client.compileClasspath
+            destinationDirectory = output
+        }
+        tasks.register('checkMesh', JavaExec) {
+            dependsOn compileChecks
+            classpath = files(output) + sourceSets.client.output + sourceSets.client.compileClasspath
+            mainClass = 'dev.winter.seedlod.client.FaceRunsTest'
+        }
+    }
+}

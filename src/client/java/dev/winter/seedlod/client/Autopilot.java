@@ -26,6 +26,11 @@ final class Autopilot {
 	private long waitUntil;
 	private long idleSince;
 	private long framesUntil;
+	private long flightStart, flightLength;
+	private int recording, nextFrame;
+	private net.minecraft.world.phys.Vec3 origin, travel;
+	private float yaw, turn;
+	private final long started = System.nanoTime();
 
 	private Autopilot(Path script) throws IOException {
 		for (String line : Files.readAllLines(script)) if (!line.isBlank() && !line.startsWith("#")) this.lines.add(line.trim());
@@ -36,7 +41,7 @@ final class Autopilot {
 		if (path == null) return null;
 		FrameStats.enabled = true;
 		// Voxy builds its shaders with statistics only if this is on when its renderer starts.
-		RenderStatistics.enabled = true;
+		if (SeedLodClient.usesVoxy() && Boolean.getBoolean("seedlod.benchVoxyStats")) RenderStatistics.enabled = true;
 		try {
 			return new Autopilot(Path.of(path));
 		} catch (IOException e) {
@@ -46,6 +51,20 @@ final class Autopilot {
 	}
 
 	void tick(Minecraft mc, @Nullable Session session) {
+		if (this.recording > 0 && mc.player != null) {
+			Screenshot.grab(mc.gameDirectory, "capture" + (10000 + this.nextFrame++) + ".png",
+				mc.gameRenderer.mainRenderTarget(), 1, message -> {});
+			this.recording--;
+		}
+		if (this.flightLength > 0 && mc.player != null) {
+			double t = Math.min(1.0, (double) (System.nanoTime() - this.flightStart) / this.flightLength);
+			mc.player.setPos(this.origin.add(this.travel.scale(t)));
+			mc.player.setYRot(this.yaw + this.turn * (float)t);
+			if (t >= 1) {
+				this.flightLength = 0;
+				SeedLod.LOG.info("[autopilot] flight finished at {} yaw {}", mc.player.position(), mc.player.getYRot());
+			}
+		}
 		if (this.framesUntil != 0 && System.currentTimeMillis() >= this.framesUntil) {
 			SeedLod.LOG.info("[autopilot] frames: {}", FrameStats.summary());
 			this.framesUntil = 0;
@@ -58,11 +77,15 @@ final class Autopilot {
 			case "sleep" -> this.waitUntil = System.currentTimeMillis() + (long) (Double.parseDouble(arg) * 1000);
 			case "idle" -> {
 				if (this.idleSince == 0) this.idleSince = System.currentTimeMillis();
-				boolean noSession = session == null && System.currentTimeMillis() - this.idleSince > 60_000;
-				if (!noSession && (session == null || !session.idle())) return;
+				boolean ready = SeedLodClient.usesNativeRenderer() ? NativeRenderer.idle() : session != null && session.idle();
+				long elapsed = System.currentTimeMillis() - this.idleSince;
+				if (!ready && elapsed < 300_000) return;
+				SeedLod.LOG.info("[autopilot] {} at {} ms, waited {} ms", ready ? "ready" : "TIMEOUT",
+					(System.nanoTime() - this.started) / 1_000_000L, elapsed);
 				this.idleSince = 0;
 			}
-			case "status" -> SeedLod.LOG.info("[autopilot] {}", session == null ? "no session" : session.status());
+			case "status" -> SeedLod.LOG.info("[autopilot] {}", SeedLodClient.usesNativeRenderer()
+				? NativeRenderer.status() : session == null ? "no session" : session.status());
 			case "where" -> {
 				var pos = mc.player.blockPosition();
 				int ground = mc.level.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE, pos.getX(), pos.getZ());
@@ -84,6 +107,11 @@ final class Autopilot {
 					: session.compareTrees(server.getLevel(mc.level.dimension()), pos.getX(), pos.getZ()));
 			}
 			case "lods" -> {
+				if (SeedLodClient.usesNativeRenderer()) {
+					SeedLod.LOG.info("[autopilot] {}", NativeRenderer.status());
+					break;
+				}
+				if (!RenderStatistics.enabled) break;
 				int[] drawn = RenderStatistics.hierarchicalRenderSections;
 				SeedLod.LOG.info("[autopilot] lods: drawn l0..l4 {}/{}/{}/{}/{}", drawn[0], drawn[1], drawn[2], drawn[3], drawn[4]);
 			}
@@ -95,9 +123,40 @@ final class Autopilot {
 				FrameStats.reset();
 				this.framesUntil = System.currentTimeMillis() + (long) (Double.parseDouble(arg) * 1000);
 			}
-			case "frames" -> {
+			case "graphics" -> {
+				if (mc.getSingleplayerServer() == null || !arg.matches("(on|off) (fancy|fast)"))
+					throw new IllegalArgumentException("Use graphics on|off fancy|fast in a local test world");
+				mc.options.ambientOcclusion().set(arg.startsWith("on"));
+				mc.options.cutoutLeaves().set(arg.endsWith("fancy"));
+			}
+			case "reloadIris" -> {
+				if (!FabricLoader.getInstance().isModLoaded("iris")) throw new IllegalStateException("Iris required");
+				try {
+					net.irisshaders.iris.Iris.reload();
+				} catch (IOException error) {
+					throw new java.io.UncheckedIOException(error);
+				}
+			}
+			case "record" -> this.recording = Integer.parseInt(arg);
+			case "frames", "flight" -> {
+				String[] parts = arg.split(" ");
+				if (line.startsWith("flight ")) {
+					if (mc.getSingleplayerServer() == null || !mc.player.isSpectator()) {
+						throw new IllegalStateException("Benchmark flight requires a local spectator");
+					}
+					this.origin = mc.player.position();
+					this.yaw = mc.player.getYRot();
+					this.travel = new net.minecraft.world.phys.Vec3(Double.parseDouble(parts[1]), Double.parseDouble(parts[2]), Double.parseDouble(parts[3]));
+					this.turn = Float.parseFloat(parts[4]);
+					this.flightStart = System.nanoTime();
+					this.flightLength = (long)(Double.parseDouble(parts[0]) * 1e9);
+				}
+				var window = mc.getWindow();
+				SeedLod.LOG.info("[autopilot] view {}x{} distance {} fov {} at {} yaw {} pitch {}",
+					window.getWidth(), window.getHeight(), mc.options.getEffectiveRenderDistance(), mc.options.fov().get(),
+					mc.player.position(), mc.player.getYRot(), mc.player.getXRot());
 				FrameStats.reset();
-				this.framesUntil = System.currentTimeMillis() + (long) (Double.parseDouble(arg) * 1000);
+				this.framesUntil = System.currentTimeMillis() + (long) (Double.parseDouble(parts[0]) * 1000);
 				this.waitUntil = this.framesUntil;
 			}
 			// Opens a mod's Mod Menu config screen, by mod id.

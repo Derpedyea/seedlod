@@ -62,6 +62,8 @@ final class Session {
 	private final BooleanSupplier canWrite;
 	private final int biomeBlend;
 	private final boolean structures;
+	private final boolean gpuTerrain;
+	private final TileGen.DistantMode distantMode;
 	private final LodTree.RealChunks real;
 	/** No saved record yet: whether Voxy's data is all recorded is decided at the first plan, by looking. */
 	private boolean realUnknown = true;
@@ -71,6 +73,10 @@ final class Session {
 	private final List<Thread> workers = new ArrayList<>();
 	private final AtomicInteger busy = new AtomicInteger();
 	private final AtomicLong tilesDone = new AtomicLong();
+	private final AtomicLong generateNanos = new AtomicLong();
+	private final AtomicLong waitingNanos = new AtomicLong();
+	private final AtomicLong writeNanos = new AtomicLong();
+	private final AtomicLong gpuGrids = new AtomicLong();
 	private final long startedAt = System.nanoTime();
 	private volatile boolean stopped;
 	private boolean dirty;
@@ -89,6 +95,8 @@ final class Session {
 		this.canWrite = canWrite;
 		this.biomeBlend = config.biomeBlend;
 		this.structures = config.structures;
+		this.gpuTerrain = config.gpuTerrain;
+		this.distantMode = config.distantMode;
 		this.engine.acquireRef();
 		this.real = LodTree.real(engine);
 		this.loadDone();
@@ -170,7 +178,7 @@ final class Session {
 
 	private void work() {
 		Niceness.lowerCurrentThread(10);
-		try (TileGen gen = new TileGen(this.view).withBiomeBlend(this.biomeBlend).withStructures(this.structures)) {
+		try (TileGen gen = new TileGen(this.view).withBiomeBlend(this.biomeBlend).withStructures(this.structures).withGpu(this.gpuTerrain).withDistantMode(this.distantMode)) {
 			VoxyWriter writer = new VoxyWriter(this.engine);
 			while (!this.stopped) {
 				Job job = this.queue.poll();
@@ -184,15 +192,24 @@ final class Session {
 				}
 				long key = key(job.lvl, job.groupX, job.groupZ);
 				synchronized (this.done) {
-					this.inFlight.add(key);
+					// A worker may have taken this job while the new plan was being published.
+					if (this.done.contains(key) || !this.inFlight.add(key)) continue;
 				}
 				this.busy.incrementAndGet();
 				try {
 					if (!LodTree.allRealGroup(this.real, job.lvl, job.groupX, job.groupZ)) {
+						long start = System.nanoTime();
+						long before = gen.gpuGrids();
 						Tile[] group = gen.generateGroup(job.lvl, job.groupX, job.groupZ);
+						long generated = System.nanoTime();
 						while (!this.canWrite.getAsBoolean() && !this.stopped) Thread.sleep(20);
 						if (this.stopped || !this.engine.isLive()) break;
+						long ready = System.nanoTime();
 						writer.writeGroup(group);
+						this.writeNanos.addAndGet(System.nanoTime() - ready);
+						this.waitingNanos.addAndGet(ready - generated);
+						this.generateNanos.addAndGet(generated - start);
+						this.gpuGrids.addAndGet(gen.gpuGrids() - before);
 						gen.trimBuffers();
 						this.tilesDone.addAndGet(4);
 					}
@@ -219,9 +236,11 @@ final class Session {
 			for (long key : this.done) perLevel[(int) (key >>> 60)]++;
 		}
 		double secs = (System.nanoTime() - this.startedAt) / 1e9;
-		return String.format("queued %d, busy %d/%d, done groups l0..l4 %d/%d/%d/%d/%d, %.1f tiles/s",
+		long tiles = this.tilesDone.get();
+		double divisor = 1e6 * Math.max(1, tiles);
+		return String.format("queued %d, busy %d/%d, done groups l0..l4 %d/%d/%d/%d/%d, %.1f tiles/s, gen %.2f, wait %.2f, write %.2f ms/tile, %d GPU grids",
 			this.queue.size(), this.busy.get(), this.workers.size(), perLevel[0], perLevel[1], perLevel[2], perLevel[3], perLevel[4],
-			this.tilesDone.get() / secs);
+			tiles / secs, this.generateNanos.get() / divisor, this.waitingNanos.get() / divisor, this.writeNanos.get() / divisor, this.gpuGrids.get());
 	}
 
 	/** Dev aid: the biome and tree mix we compute at a block. */

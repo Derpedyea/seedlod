@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.objects.Reference2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -124,7 +125,7 @@ public final class RealTrees {
 		return b;
 	}
 
-	void plant(Tile area, int[] topVoxel, boolean hadStructures) {
+	void plant(Tile area, int[] topVoxel, boolean hadStructures, BitSet edited) {
 		// Pre-collect tree feature bits for biomes present in this area so barren areas skip completely.
 		this.areaBits.clear();
 		Holder<Biome> firstBiome = null;
@@ -148,10 +149,10 @@ public final class RealTrees {
 		}
 		if (activeCount == 0) return;
 
-		this.stage.bind(area, topVoxel, hadStructures);
+		this.stage.bind(area, topVoxel, hadStructures, edited);
 		int minX = this.stage.minX, minZ = this.stage.minZ, span = this.stage.span;
 		int scanStep = Math.max(4, this.stage.step);
-		NO_LEVEL.set(this.view.level == null);
+		NO_LEVEL.set(this.view.level == null || !this.view.level.getServer().isSameThread());
 		try {
 			for (int cz = Math.floorDiv(minZ, 16); cz <= Math.floorDiv(minZ + span - 1, 16); cz++)
 				for (int cx = Math.floorDiv(minX, 16); cx <= Math.floorDiv(minX + span - 1, 16); cx++) {
@@ -270,6 +271,13 @@ public final class RealTrees {
 		int[] colMaxVy = new int[0];
 		/** Whether any tree has written to this column since bind (false => O(1) height from baseTopVoxel/seaVy!). */
 		boolean[] colDirty = new boolean[0];
+		// Water placed by terrain plugins is absent from the original biome and density maps.
+		private final BitSet flooded = new BitSet();
+
+		public boolean flooded(BlockPos pos) {
+			int col = this.area.column(pos.getX(), pos.getZ());
+			return col >= 0 && this.flooded.get(col);
+		}
 		final Reference2BooleanOpenHashMap<BlockState> leavesCache = new Reference2BooleanOpenHashMap<>();
 		final Reference2BooleanOpenHashMap<BlockState> logsCache = new Reference2BooleanOpenHashMap<>();
 		final Reference2BooleanOpenHashMap<BlockState> replaceableCache = new Reference2BooleanOpenHashMap<>();
@@ -346,7 +354,7 @@ public final class RealTrees {
 		) {
 			Tile a = this.area;
 			int column = a.column(bx, bz);
-			if (column < 0) return;
+			if (column < 0 || this.flooded.get(column)) return;
 			int idx = vy + column * a.voxelsY;
 			BlockState cur = a.states[idx];
 			if (cur != null) {
@@ -396,7 +404,7 @@ public final class RealTrees {
 		) {
 			Tile a = this.area;
 			int column = a.column(pos.getX(), pos.getZ());
-			if (column < 0) return false;
+			if (column < 0 || this.flooded.get(column)) return false;
 			int vy = (pos.getY() >> a.lvl) - a.voxelMinY;
 			if (vy < 0 || vy >= a.voxelsY) return false;
 			int idx = vy + column * a.voxelsY;
@@ -432,7 +440,7 @@ public final class RealTrees {
 			super(view, biomes);
 		}
 
-		void bind(Tile area, int[] topVoxel, boolean hadStructures) {
+		void bind(Tile area, int[] topVoxel, boolean hadStructures, BitSet edited) {
 			this.area = area;
 			this.hadStructures = hadStructures;
 			this.baseTopVoxel = topVoxel;
@@ -452,6 +460,16 @@ public final class RealTrees {
 			this.seaVy = seaVy;
 			for (int i = 0; i < columns; i++) {
 				this.colMaxVy[i] = Math.max(topVoxel[i], seaVy);
+			}
+			// The pre-material density heights miss water above sea level and edited beds.
+			// Use the final blocks for every heightmap on just the modified columns.
+			this.flooded.clear();
+			for (int i = edited.nextSetBit(0); i >= 0; i = edited.nextSetBit(i + 1)) {
+				this.colDirty[i] = true;
+				int y = this.colMaxVy[i] = area.columnTop(i);
+				int base = i * area.voxelsY;
+				while (y >= 0 && area.states[base + y] == null) y--;
+				if (y >= 0 && !area.states[base + y].getFluidState().isEmpty()) this.flooded.set(i);
 			}
 			this.activeTopsCount = 0;
 			for (int i = 0; i < this.tops.length; i++) {
@@ -493,7 +511,7 @@ public final class RealTrees {
 		public boolean setBlock(BlockPos pos, BlockState state, int flags, int recursionLeft) {
 			Tile a = this.area;
 			int column = a.column(pos.getX(), pos.getZ());
-			if (column < 0) return false;
+			if (column < 0 || this.flooded.get(column)) return false;
 			int vy = (pos.getY() >> a.lvl) - a.voxelMinY;
 			if (vy < 0 || vy >= a.voxelsY) return false;
 			int index = vy + column * a.voxelsY;
@@ -547,7 +565,8 @@ public final class RealTrees {
 
 		@Override
 		public ServerLevel getLevel() {
-			if (this.view.level != null) return this.view.level;
+			// Modded features must not tick or query a live level from the terrain workers.
+			if (this.view.level != null && this.view.level.getServer().isSameThread()) return this.view.level;
 			throw new UnsupportedOperationException("Seed LOD's terrain has no live ServerLevel");
 		}
 	}

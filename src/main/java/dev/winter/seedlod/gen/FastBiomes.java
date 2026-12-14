@@ -147,6 +147,33 @@ final class FastBiomes {
 		);
 	}
 
+	/** Climate is independent of height here. Only the final biome lookup needs the surface. */
+	void sampleGrid(DensityVolume qVol) {
+		boolean expand = this.fastSurface != null && this.fastSurface.fastDistant && this.fastSurface.hasTileGrid();
+		int size = expand ? this.fastSurface.cachedGridNx() : 0;
+		int qCount = expand ? size * size : qVol.size();
+		if (this.qTemp.length < qCount) {
+			this.qTemp = new float[qCount];
+			this.qHum = new float[qCount];
+			this.qCont = new float[qCount];
+			this.qEros = new float[qCount];
+			this.qWeird = new float[qCount];
+			this.qOff = new float[qCount];
+		}
+
+		try (ScopedDensityBuffer tBuf = this.temperature.sampleVolume(qVol);
+			 ScopedDensityBuffer hBuf = this.humidity.sampleVolume(qVol);
+			 ScopedDensityBuffer cBuf = this.continents.sampleVolume(qVol);
+			 ScopedDensityBuffer eBuf = this.erosion.sampleVolume(qVol);
+			 ScopedDensityBuffer wBuf = this.weirdness.sampleVolume(qVol)) {
+			FastSurfaceSampler.copyGrid(tBuf.values, this.qTemp, qCount, size);
+			FastSurfaceSampler.copyGrid(hBuf.values, this.qHum, qCount, size);
+			FastSurfaceSampler.copyGrid(cBuf.values, this.qCont, qCount, size);
+			FastSurfaceSampler.copyGrid(eBuf.values, this.qEros, qCount, size);
+			FastSurfaceSampler.copyGrid(wBuf.values, this.qWeird, qCount, size);
+		}
+	}
+
 	/**
 	 * Batch-fills {@code tile.biomes} for all {@code size * size} columns in one vectorized 2D pass.
 	 * At lvl 3-4, hits {@link FastSurfaceSampler}'s cached 2D volume for {@code continents/erosion/ridges/shift_x/shift_z}
@@ -157,30 +184,23 @@ final class FastBiomes {
 		int half = step >> 1;
 		int cols = size * size;
 
-		// Fast path A (lvl 2-4 with FastSurfaceSampler): reuse the exact 2D volume & offset array FastSurfaceSampler just computed!
-		if (this.fastSurface != null && this.fastSurface.isCachedTileExact() && this.fastSurface.cachedVol2d() != null) {
-			DensityVolume vol2d = this.fastSurface.cachedVol2d();
+		// Fast path A (lvl 2-4 with FastSurfaceSampler): reuse the 2D fields and offset array FastSurfaceSampler just computed!
+		if (this.fastSurface != null && this.fastSurface.hasTileGrid() && this.fastSurface.cachedVol2d() != null) {
 			float[] cachedOffsets = this.fastSurface.cachedOffsetGrid();
-			try (ScopedDensityBuffer tBuf = this.temperature.sampleVolume(vol2d);
-				 ScopedDensityBuffer hBuf = this.humidity.sampleVolume(vol2d);
-				 ScopedDensityBuffer cBuf = this.continents.sampleVolume(vol2d);
-				 ScopedDensityBuffer eBuf = this.erosion.sampleVolume(vol2d);
-				 ScopedDensityBuffer wBuf = this.weirdness.sampleVolume(vol2d)) {
-				float[] tv = tBuf.values, hv = hBuf.values, cv = cBuf.values, ev = eBuf.values, wv = wBuf.values;
-				Holder<Biome>[] out = tile.biomes;
-				if (this.prevRowLeaf.length < size) this.prevRowLeaf = new int[size];
-				int[] rowHints = this.prevRowLeaf;
-				java.util.Arrays.fill(rowHints, 0, size, -1);
-				FastClimateTree.Cursor cur = this.treeCursor;
-				for (int z = 0; z < size; z++) {
-					int row = z * size;
-					for (int x = 0; x < size; x++) {
-						int col = row + x;
-						int surfaceY = (Math.max(top[col], seaLevel - 1) >> 2) << 2;
-						float d = this.fastSurface.depthGradient(surfaceY) + cachedOffsets[col];
-						out[col] = this.lookupWithHint(rowHints[x], tv[col], hv[col], cv[col], ev[col], d, wv[col]);
-						rowHints[x] = cur.lastNode();
-					}
+			float[] tv = this.qTemp, hv = this.qHum, cv = this.qCont, ev = this.qEros, wv = this.qWeird;
+			Holder<Biome>[] out = tile.biomes;
+			if (this.prevRowLeaf.length < size) this.prevRowLeaf = new int[size];
+			int[] rowHints = this.prevRowLeaf;
+			java.util.Arrays.fill(rowHints, 0, size, -1);
+			FastClimateTree.Cursor cur = this.treeCursor;
+			for (int z = 0; z < size; z++) {
+				int row = z * size;
+				for (int x = 0; x < size; x++) {
+					int col = row + x;
+					int surfaceY = (Math.max(top[col], seaLevel - 1) >> 2) << 2;
+					float d = this.fastSurface.depthGradient(surfaceY) + cachedOffsets[col];
+					out[col] = this.lookupWithHint(rowHints[x], tv[col], hv[col], cv[col], ev[col], d, wv[col]);
+					rowHints[x] = cur.lastNode();
 				}
 			}
 			return;
@@ -188,37 +208,30 @@ final class FastBiomes {
 
 		// Fast path B (lvl 0-1 with FastSurfaceSampler): reuse the exact cell-corner 4-block quart DensityVolume & offset array!
 		if (this.fastSurface != null && this.fastSurface.cachedVol2d() != null && this.fastSurface.cachedGridStep() == 4) {
-			DensityVolume qVol = this.fastSurface.cachedVol2d();
 			float[] cachedOffsets = this.fastSurface.cachedOffsetGrid();
 			int minQx = this.fastSurface.cachedGridX0() >> 2;
 			int minQz = this.fastSurface.cachedGridZ0() >> 2;
 			int qnx = this.fastSurface.cachedGridNx();
 			int qCount = qnx * this.fastSurface.cachedGridNz();
-			try (ScopedDensityBuffer tBuf = this.temperature.sampleVolume(qVol);
-				 ScopedDensityBuffer hBuf = this.humidity.sampleVolume(qVol);
-				 ScopedDensityBuffer cBuf = this.continents.sampleVolume(qVol);
-				 ScopedDensityBuffer eBuf = this.erosion.sampleVolume(qVol);
-				 ScopedDensityBuffer wBuf = this.weirdness.sampleVolume(qVol)) {
-				float[] tv = tBuf.values, hv = hBuf.values, cv = cBuf.values, ev = eBuf.values, wv = wBuf.values;
-				@SuppressWarnings("unchecked")
-				Holder<Biome>[] quartBiomes = new Holder[qCount];
-				Holder<Biome>[] out = tile.biomes;
-				for (int z = 0; z < size; z++) {
-					int qz = ((originZ + z * step + half) >> 2) - minQz;
-					int qRow = qz * qnx;
-					for (int x = 0; x < size; x++) {
-						int qx = ((originX + x * step + half) >> 2) - minQx;
-						int qi = qx + qRow;
-						Holder<Biome> b = quartBiomes[qi];
-						if (b == null) {
-							int col = x + z * size;
-							int surfaceY = (Math.max(top[col], seaLevel - 1) >> 2) << 2;
-							float d = this.fastSurface.depthGradient(surfaceY) + cachedOffsets[qi];
-							b = this.lookup(tv[qi], hv[qi], cv[qi], ev[qi], d, wv[qi]);
-							quartBiomes[qi] = b;
-						}
-						out[x + z * size] = b;
+			float[] tv = this.qTemp, hv = this.qHum, cv = this.qCont, ev = this.qEros, wv = this.qWeird;
+			@SuppressWarnings("unchecked")
+			Holder<Biome>[] quartBiomes = new Holder[qCount];
+			Holder<Biome>[] out = tile.biomes;
+			for (int z = 0; z < size; z++) {
+				int qz = ((originZ + z * step + half) >> 2) - minQz;
+				int qRow = qz * qnx;
+				for (int x = 0; x < size; x++) {
+					int qx = ((originX + x * step + half) >> 2) - minQx;
+					int qi = qx + qRow;
+					Holder<Biome> b = quartBiomes[qi];
+					if (b == null) {
+						int col = x + z * size;
+						int surfaceY = (Math.max(top[col], seaLevel - 1) >> 2) << 2;
+						float d = this.fastSurface.depthGradient(surfaceY) + cachedOffsets[qi];
+						b = this.lookup(tv[qi], hv[qi], cv[qi], ev[qi], d, wv[qi]);
+						quartBiomes[qi] = b;
 					}
+					out[x + z * size] = b;
 				}
 			}
 			return;
@@ -262,27 +275,8 @@ final class FastBiomes {
 		int qnx = maxQx - minQx + 1;
 		int qnz = maxQz - minQz + 1;
 		int qCount = qnx * qnz;
-		if (this.qTemp.length < qCount) {
-			this.qTemp = new float[qCount];
-			this.qHum = new float[qCount];
-			this.qCont = new float[qCount];
-			this.qEros = new float[qCount];
-			this.qWeird = new float[qCount];
-			this.qOff = new float[qCount];
-		}
-
 		DensityVolume qVol = new DensityVolume(qnx, 1, qnz, minQx << 2, 0, minQz << 2, 4, 1, 4);
-		try (ScopedDensityBuffer tBuf = this.temperature.sampleVolume(qVol);
-			 ScopedDensityBuffer hBuf = this.humidity.sampleVolume(qVol);
-			 ScopedDensityBuffer cBuf = this.continents.sampleVolume(qVol);
-			 ScopedDensityBuffer eBuf = this.erosion.sampleVolume(qVol);
-			 ScopedDensityBuffer wBuf = this.weirdness.sampleVolume(qVol)) {
-			System.arraycopy(tBuf.values, 0, this.qTemp, 0, qCount);
-			System.arraycopy(hBuf.values, 0, this.qHum, 0, qCount);
-			System.arraycopy(cBuf.values, 0, this.qCont, 0, qCount);
-			System.arraycopy(eBuf.values, 0, this.qEros, 0, qCount);
-			System.arraycopy(wBuf.values, 0, this.qWeird, 0, qCount);
-		}
+		this.sampleGrid(qVol);
 		// depth(x, 0, z) = depthGradient(0) + offset(x, z), so offset = depth(x, 0, z) - depthGradient(0)
 		float grad0 = this.fastSurface.depthGradient(0);
 		try (ScopedDensityBuffer d0Buf = this.depth.sampleVolume(qVol)) {

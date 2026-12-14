@@ -59,6 +59,12 @@ final class TreePlanter {
 			for (int x = 0; x < Tile.SIZE; x++) {
 				int column = x + z * Tile.SIZE;
 				if (this.cover[column] <= 0) continue;
+				// A coarse crown voxel can span a whole channel. Never replace open water.
+				int surface = tile.columnTop(column);
+				if (surface >= 0) {
+					var state = tile.states[column * tile.voxelsY + surface];
+					if (state != null && !state.getFluidState().isEmpty()) continue;
+				}
 				int bottom = Math.floorDiv(this.crownBottom[column], step) - tile.voxelMinY;
 				int top = Math.floorDiv(this.crownTop[column] - 1, step) - tile.voxelMinY;
 				bottom = Math.max(bottom, this.ground[column] + 1);

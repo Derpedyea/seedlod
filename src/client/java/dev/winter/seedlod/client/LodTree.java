@@ -50,16 +50,19 @@ public final class LodTree {
 			this.changed |= this.chunks.add(key(chunkX, chunkZ));
 		}
 
-		synchronized void fillOurColumns(int lvl, int sectionX, int sectionZ, long[] raw, boolean[] ours) {
+		synchronized boolean fillOurColumns(int lvl, int sectionX, int sectionZ, long[] raw, boolean[] ours) {
 			int span = 16 >> lvl;
+			boolean allOurs = true;
 			boolean isComplete = this.complete;
 			for (int cz = 0; cz < 32; cz += span)
 				for (int cx = 0; cx < 32; cx += span) {
 					boolean free = !this.chunks.contains(key((sectionX * 32 + cx) << lvl >> 4, (sectionZ * 32 + cz) << lvl >> 4))
 						&& (isComplete || onlySky(raw, cx, cz, span));
+					allOurs &= free;
 					for (int z = cz; z < cz + span; z++)
 						for (int x = cx; x < cx + span; x++) ours[x + z * 32] = free;
 				}
+			return allOurs;
 		}
 
 		synchronized boolean contains(int chunkX, int chunkZ) {

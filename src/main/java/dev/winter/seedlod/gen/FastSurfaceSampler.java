@@ -36,6 +36,11 @@ final class FastSurfaceSampler {
 	private final DensitySampler.Bound baseOffset2d; // offset + jagged_term
 	private final DensitySampler.Bound factor2d;
 	private final FastBlendedNoise blended;
+	private @Nullable GpuSurface gpu;
+	private boolean benchmarkAllLevels;
+	boolean fastDistant;
+	long gpuGrids;
+
 	private final DensitySampler.@Nullable Bound entrances5x;
 	private final int cellXz;
 	private final int cellY;
@@ -68,16 +73,16 @@ final class FastSurfaceSampler {
 	// Cached 2D tile/corner grid for O(1) preliminary_surface_level lookup and biome depth sharing
 	private @Nullable DensityVolume cachedVol2d;
 	private int cachedGridX0, cachedGridZ0, cachedGridStep, cachedGridNx, cachedGridNz;
-	private boolean cachedTileExact;
+	private boolean tileGrid;
 	private final it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap prelimCornerCache = new it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap();
 
-	/** Returns the cached 2D offset array matching {@link #cachedVol2d()}, or null if unavailable. */
+	/** Offsets on the output grid. In fast modes the source volume is smaller. */
 	float @Nullable [] cachedOffsetGrid() {
 		return this.cachedVol2d != null ? this.colOffset : null;
 	}
 
 	@Nullable DensityVolume cachedVol2d() { return this.cachedVol2d; }
-	boolean isCachedTileExact() { return this.cachedTileExact; }
+	boolean hasTileGrid() { return this.tileGrid; }
 	int cachedGridX0() { return this.cachedGridX0; }
 	int cachedGridZ0() { return this.cachedGridZ0; }
 	int cachedGridStep() { return this.cachedGridStep; }
@@ -87,6 +92,68 @@ final class FastSurfaceSampler {
 	/** Evaluates the Overworld depth Y-gradient at {@code y} (used to compute biome {@code depth = grad(y) + offset}). */
 	float depthGradient(int y) {
 		return this.evalDepthGrad(y);
+	}
+
+	/** Expand a half-resolution field to the output lattice. Both axes are world-aligned. */
+	static void copyGrid(float[] src, float[] dst, int count, int expandedSide) {
+		if (expandedSide == 0) {
+			System.arraycopy(src, 0, dst, 0, count);
+			return;
+		}
+		int size = expandedSide;
+		int stride = size / 2 + 1;
+		for (int z = 0; z < size; z += 2) {
+			int s = (z / 2) * stride, d = z * size;
+			for (int x = 0; x < size; x += 2, s++, d += 2) {
+				float a = src[s], b = src[s + 1], c = src[s + stride], e = src[s + stride + 1];
+				dst[d] = a;
+				dst[d + 1] = (a + b) * 0.5f;
+				dst[d + size] = (a + c) * 0.5f;
+				dst[d + size + 1] = (a + b + c + e) * 0.25f;
+			}
+		}
+	}
+
+	void enableGpu(boolean allLevels) {
+		this.benchmarkAllLevels = allLevels;
+		if (this.gpu == null) this.gpu = GpuSurface.open(this.blended);
+	}
+
+	void closeGpu() {
+		if (this.gpu != null) this.gpu.close();
+		this.gpu = null;
+	}
+
+	/** Queue the readback too, then sample independent climate and material noise while the GPU runs. */
+	private float @Nullable [] gpuGrid(int level, int ny, int y0, int stepY, int extra, Runnable sample2d) {
+		boolean submitted = false;
+		// Level 4 only amortizes the round trip when processing all four tiles together.
+		boolean batchedFar = level == 4 && this.fastDistant && this.cachedGridNx == 2 * Tile.SIZE;
+		if (this.gpu != null && (this.benchmarkAllLevels || (level >= 1 && level <= 3) || batchedFar)) {
+			try {
+				submitted = this.gpu.submit(this, level, this.cachedGridNx, this.cachedGridNz, ny, this.cachedGridX0, this.cachedGridZ0,
+					y0, this.cachedGridStep, stepY, extra, this.colBaseOff, this.colFactor);
+			} catch (RuntimeException | LinkageError e) {
+				this.closeGpu();
+				Hooks.report("GPU terrain dispatch failed, continuing on CPU", e);
+			}
+		}
+		float[] result = null;
+		try {
+			sample2d.run();
+		} finally {
+			// Even if a mod's climate sampler throws, wait before reusing host memory on the next tile.
+			if (submitted) {
+				try {
+					result = this.gpu.finish();
+					this.gpuGrids++;
+				} catch (RuntimeException | LinkageError e) {
+					this.closeGpu();
+					Hooks.report("GPU terrain readback failed, continuing on CPU", e);
+				}
+			}
+		}
+		return result;
 	}
 
 	void releaseScratch() {
@@ -456,14 +523,14 @@ final class FastSurfaceSampler {
 	 * {@code y > topVoxel[col]} are air. When no overhang occurs in the top soil band, {@code colSolidFloor[col] =
 	 * topVoxel[col] + 1}, avoiding all {@code solid[]} writes and clears completely.
 	 */
-	void sampleSolid(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks) {
+	void sampleSolid(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks, Runnable sample2d) {
 		this.cachedVol2d = null;
-		this.cachedTileExact = false;
+		this.tileGrid = false;
 		if (tile.lvl >= 2) {
-			this.sampleCoarse(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, ruleDepthBlocks);
+			this.sampleCoarse(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, ruleDepthBlocks, sample2d);
 			return;
 		}
-		this.sampleInterpolated(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, ruleDepthBlocks);
+		this.sampleInterpolated(tile, solid, topVoxel, colSolidFloor, originX, originZ, step, ruleDepthBlocks, sample2d);
 	}
 
 	/**
@@ -526,12 +593,29 @@ final class FastSurfaceSampler {
 		return lo + 1;
 	}
 
+	boolean clamped(int by) {
+		return (this.hasTopClamp && by > this.topFromY) || (this.hasBotClamp && by < this.botToY);
+	}
+
 	private boolean isCoarseSolid(FastBlendedNoise bn, int by, float baseOff, float factor, float tol) {
 		float s = this.evalShapeS(by, baseOff, factor);
-		if ((this.hasTopClamp && by > this.topFromY) || (this.hasBotClamp && by < this.botToY)) {
+		if (this.clamped(by)) {
 			return this.applyYClamp(by, s + bn.eval(by, Math.max(0.004F, tol))) > 0.0F;
 		}
 		return bn.isPositive(by, s, tol);
+	}
+
+	record Bounds(int low, int high, int estimate) {}
+
+	Bounds bounds(float baseOff, float factor, int y0, int step, int height) {
+		int last = y0 + (height - 1) * step;
+		int hi = Math.clamp(Math.floorDiv(this.maxPossibleSolidY(baseOff, factor, y0, last) - y0, step), 0, height - 1);
+		int lo = Math.clamp(Math.floorDiv(this.minPossibleAirY(baseOff, factor, y0, last) - y0, step), 0, hi);
+		float target = -baseOff;
+		int estimate = target >= this.depthFromVal ? this.depthFromY : target <= this.depthToVal ? this.depthToY
+			: this.depthFromY + Math.round((target - this.depthFromVal) / this.depthSlope);
+		int mid = Math.clamp(Math.floorDiv(estimate - y0, step), lo, hi);
+		return new Bounds(lo, hi, mid);
 	}
 
 	/**
@@ -539,23 +623,25 @@ final class FastSurfaceSampler {
 	 * Probes {@code vyEst} (where {@code S(y) == 0}) first, walking up or down 1–3 voxels instead of scanning
 	 * 10–15 empty sky voxels from {@code vyHi}.
 	 */
-	private void sampleCoarse(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks) {
+	private void sampleCoarse(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks, Runnable sample2d) {
 		int size = tile.size;
 		int half = step >> 1;
 		int voxelMinY = tile.voxelMinY;
 		int voxelsY = tile.voxelsY;
 		int minBlockY = voxelMinY * step + half;
-		int maxBlockY = (voxelMinY + voxelsY - 1) * step + half;
 		int cols = size * size;
 		this.ensureColScratch(cols);
 
-		DensityVolume vol2d = new DensityVolume(size, 1, size, originX + half, 0, originZ + half, step, 1, step);
+		// Sample one extra row and column so interpolation spans the group boundary.
+		int side = this.fastDistant ? size / 2 + 1 : size;
+		int stride = this.fastDistant ? step * 2 : step;
+		DensityVolume vol2d = new DensityVolume(side, 1, side, originX + half, 0, originZ + half, stride, 1, stride);
 		try (ScopedDensityBuffer bOff = this.baseOffset2d.sampleVolume(vol2d);
 			 ScopedDensityBuffer off = this.offset2d.sampleVolume(vol2d);
 			 ScopedDensityBuffer fac = this.factor2d.sampleVolume(vol2d)) {
-			System.arraycopy(bOff.values, 0, this.colBaseOff, 0, cols);
-			System.arraycopy(off.values, 0, this.colOffset, 0, cols);
-			System.arraycopy(fac.values, 0, this.colFactor, 0, cols);
+			copyGrid(bOff.values, this.colBaseOff, cols, this.fastDistant ? size : 0);
+			copyGrid(off.values, this.colOffset, cols, this.fastDistant ? size : 0);
+			copyGrid(fac.values, this.colFactor, cols, this.fastDistant ? size : 0);
 		}
 		this.cachedVol2d = vol2d;
 		this.cachedGridX0 = originX + half;
@@ -563,9 +649,10 @@ final class FastSurfaceSampler {
 		this.cachedGridStep = step;
 		this.cachedGridNx = size;
 		this.cachedGridNz = size;
-		this.cachedTileExact = true;
+		this.tileGrid = true;
 
 		int extraDepthVoxels = Math.max(0, (ruleDepthBlocks - 1) / step);
+		float[] gpuTop = this.gpuGrid(tile.lvl, voxelsY, minBlockY, step, extraDepthVoxels, sample2d);
 		float tol = tile.lvl == 2 ? 0.008F : 0.015F;
 		FastBlendedNoise bn = this.blended;
 
@@ -578,18 +665,13 @@ final class FastSurfaceSampler {
 				float baseOff = this.colBaseOff[col];
 				float factor = this.colFactor[col];
 
-				int yHiBlock = this.maxPossibleSolidY(baseOff, factor, minBlockY, maxBlockY);
-				int yLoBlock = this.minPossibleAirY(baseOff, factor, minBlockY, maxBlockY);
-				int vyHi = Math.clamp(Math.floorDiv(yHiBlock - half, step) - voxelMinY, 0, voxelsY - 1);
-				int vyLo = Math.clamp(Math.floorDiv(yLoBlock - half, step) - voxelMinY, 0, vyHi);
-
-				// Analytical expected surface height where depthGrad(y) + baseOff == 0.
-				float targetGrad = -baseOff;
-				int yEstBlock;
-				if (targetGrad >= this.depthFromVal) yEstBlock = this.depthFromY;
-				else if (targetGrad <= this.depthToVal) yEstBlock = this.depthToY;
-				else yEstBlock = this.depthFromY + Math.round((targetGrad - this.depthFromVal) / this.depthSlope);
-				int vyEst = Math.clamp(Math.floorDiv(yEstBlock - half, step) - voxelMinY, vyLo, vyHi);
+				if (gpuTop != null && gpuTop[col] >= -1 && gpuTop[col] < voxelsY) {
+					topVoxel[col] = (int) gpuTop[col];
+					colSolidFloor[col] = topVoxel[col] + 1;
+					continue;
+				}
+				Bounds bounds = this.bounds(baseOff, factor, minBlockY, step, voxelsY);
+				int vyLo = bounds.low, vyHi = bounds.high, vyEst = bounds.estimate;
 
 				bn.beginColumn(bx, bz);
 				int foundTop;
@@ -657,7 +739,7 @@ final class FastSurfaceSampler {
 	 * interpolates by 8-block cell (bulk-skipping all-air cells, stopping once soil depth below surface is solid,
 	 * and skipping {@code solid[]} writes on non-overhang columns via {@code colSolidFloor}).
 	 */
-	private void sampleInterpolated(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks) {
+	private void sampleInterpolated(Tile tile, boolean[] solid, int[] topVoxel, int[] colSolidFloor, int originX, int originZ, int step, int ruleDepthBlocks, Runnable sample2d) {
 		int size = tile.size;
 		int half = step >> 1;
 		int voxelMinY = tile.voxelMinY;
@@ -696,7 +778,7 @@ final class FastSurfaceSampler {
 		this.cachedGridStep = cXz;
 		this.cachedGridNx = nx;
 		this.cachedGridNz = nz;
-		this.cachedTileExact = false;
+		this.tileGrid = false;
 
 		// Compute each corner's tight analytical Y cell band [cyLo..cyHi].
 		int[] rawLo = this.colCyLo;
@@ -718,6 +800,7 @@ final class FastSurfaceSampler {
 		float baseTol = tile.lvl == 0 ? 0.003F : 0.012F;
 		float relTol = tile.lvl == 0 ? 0.03F : 0.07F;
 		boolean useEntrances = tile.lvl == 0 && this.entrances5x != null;
+		float[] gpuDensity = this.gpuGrid(tile.lvl, ny, y0Block, cY, 0, sample2d);
 		float evalMargin = tile.lvl == 0 ? 0.88F : 0.72F;
 
 		for (int cz = 0; cz < nz; cz++) {
@@ -752,7 +835,7 @@ final class FastSurfaceSampler {
 					if (s > evalMargin || s < -evalMargin) {
 						sc = s;
 					} else {
-						sc = s + bn.evalAdaptive(by, s, baseTol, relTol);
+						sc = gpuDensity == null ? s + bn.evalAdaptive(by, s, baseTol, relTol) : gpuDensity[cBase + cy];
 						if (useEntrances && sc > 0.0F && sc < 1.5625F) {
 							float ent = this.entrances5x.sampleValue(bx, by, bz);
 							if (ent < sc) sc = ent;

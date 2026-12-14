@@ -8,8 +8,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 /**
- * Streams Reflowing keeps features off its rivers by asking the live server level. A client on a server has none, so
- * there its river check is off while our trees are planted; otherwise every tree would fail.
+ * Streams Reflowing keeps features off its rivers by asking the live server level. Skip that query
+ * while planting trees on a background worker or a remote client.
  */
 @Pseudo
 @Mixin(targets = "dev.streamsreflowing.config.StreamsSettings", remap = false)

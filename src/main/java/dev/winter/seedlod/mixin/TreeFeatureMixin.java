@@ -58,6 +58,10 @@ abstract class TreeFeatureMixin {
 	private void seedlod$fastPlace(WorldGenLevel level, ChunkGenerator generator, RandomSource random, BlockPos origin,
 		CallbackInfoReturnable<Boolean> cir) {
 		if (!(level instanceof RealTrees.Staged)) return;
+		if (level instanceof RealTrees.Stage stage && stage.flooded(origin)) {
+			cir.setReturnValue(false);
+			return;
+		}
 
 		List<TreeDecorator> decs = this.decorators;
 		if (decs.isEmpty()) {
