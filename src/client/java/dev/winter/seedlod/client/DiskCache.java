@@ -2,6 +2,7 @@ package dev.winter.seedlod.client;
 
 import com.google.gson.JsonElement;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
+import com.mojang.serialization.Codec;
 import com.mojang.serialization.JsonOps;
 import dev.winter.seedlod.SeedLod;
 import dev.winter.seedlod.gen.Fingerprint;
@@ -27,6 +28,7 @@ import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -49,6 +51,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.Holder;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
@@ -58,6 +61,10 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.feature.Feature;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.levelgen.structure.StructureSet;
 import net.minecraft.world.level.storage.LevelResource;
 import org.jspecify.annotations.Nullable;
 
@@ -175,6 +182,8 @@ final class DiskCache {
 			// finestLevel, detail and distance pick which nodes exist, not what a node holds.
 			parts.add("settings=" + config.distantMode + "," + config.structures + "," + config.biomeBlend + "," + config.gpuTerrain);
 			parts.add("packs=" + origin.packs());
+			// A pack can change in place under the same name. Hash the definitions trees, biomes and structures come from.
+			parts.add("worldgen=" + hex(worldgenDigest(view.registries), 16));
 			if (origin.features() != null) parts.add("features=" + new TreeMap<>(origin.features()));
 			byte[] hash = digest(String.join("\n", parts));
 			String dimension = view.dimension.identifier().toString().replaceAll("[^a-z0-9_.-]", "_");
@@ -195,6 +204,28 @@ final class DiskCache {
 			SeedLod.LOG.warn("Seed LOD disk cache unavailable, generating from the seed", error);
 			return null;
 		});
+	}
+
+	private static byte[] worldgenDigest(RegistryAccess registries) {
+		MessageDigest digest = sha256();
+		var ops = RegistryOps.create(JsonOps.INSTANCE, registries);
+		hashRegistry(digest, registries, Registries.BIOME, Biome.DIRECT_CODEC, ops);
+		hashRegistry(digest, registries, Registries.FEATURE, Feature.DIRECT_CODEC, ops);
+		hashRegistry(digest, registries, Registries.PLACED_FEATURE, PlacedFeature.DIRECT_CODEC, ops);
+		hashRegistry(digest, registries, Registries.STRUCTURE, Structure.DIRECT_CODEC, ops);
+		hashRegistry(digest, registries, Registries.STRUCTURE_SET, StructureSet.DIRECT_CODEC, ops);
+		return digest.digest();
+	}
+
+	private static <T> void hashRegistry(MessageDigest digest, RegistryAccess registries, ResourceKey<? extends Registry<T>> key,
+			Codec<T> codec, RegistryOps<JsonElement> ops) {
+		registries.lookup(key).ifPresent(registry -> registry.listElements()
+			.sorted(Comparator.comparing(holder -> holder.key().identifier().toString()))
+			.forEach(holder -> {
+				// An entry that can't be encoded still counts by name.
+				String body = codec.encodeStart(ops, holder.value()).result().map(JsonElement::toString).orElse("?");
+				digest.update((holder.key().identifier() + "=" + body + "\n").getBytes(StandardCharsets.UTF_8));
+			}));
 	}
 
 	private static @Nullable BlockState parseState(String name) {
@@ -550,8 +581,12 @@ final class DiskCache {
 	}
 
 	private static byte[] digest(String text) {
+		return sha256().digest(text.getBytes(StandardCharsets.UTF_8));
+	}
+
+	private static MessageDigest sha256() {
 		try {
-			return MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+			return MessageDigest.getInstance("SHA-256");
 		} catch (NoSuchAlgorithmException impossible) {
 			throw new IllegalStateException(impossible);
 		}
