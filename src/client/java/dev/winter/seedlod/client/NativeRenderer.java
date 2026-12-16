@@ -169,7 +169,7 @@ public final class NativeRenderer {
 	private static void updateGraphics(Minecraft mc) {
 		terrain.flushCaptures(mc.level);
 		terrain.graphics(mc.options.ambientOcclusion().get(), mc.options.cutoutLeaves().get());
-		mask.update(mc, mc.gameRenderer.mainCamera().position(), handoffDistance(mc));
+		mask.update(mc, mc.gameRenderer.mainCamera().position(), vanillaDistance(mc));
 	}
 
 	private static boolean currentModels(Minecraft mc, NativeTerrain world) {
@@ -190,6 +190,11 @@ public final class NativeRenderer {
 		// Reverse depth makes the real terrain win as soon as its mesh is present.
 		int blocks = mc.options.getEffectiveRenderDistance() * 16;
 		return Math.max(16, blocks - Math.min(80, blocks / 2));
+	}
+
+	/** Vanilla's horizontal render distance in blocks. Built columns out to here replace distant terrain. */
+	static int vanillaDistance(Minecraft mc) {
+		return mc.options.getEffectiveRenderDistance() * 16;
 	}
 
 	public static void prepare(LevelRenderState state, GpuSampler sampler) {
@@ -265,7 +270,7 @@ public final class NativeRenderer {
 		var camera = state.cameraRenderState;
 		var pos = part == Part.SECOND ? horizon.position() : camera.pos;
 		if (!camera.initialized || camera.isPanoramicMode) return;
-		int near = handoffDistance(mc);
+		int near = handoffDistance(mc), edge = vanillaDistance(mc);
 		// Callers hold a render pass open. Uploads happen in prepare() and afterWorld().
 		if (!cached) world.update(pos, near, visible, true);
 		draws = quads = 0;
@@ -285,7 +290,7 @@ public final class NativeRenderer {
 		// Per-draw parameters share the dynamic uniform ring with vanilla, including the section origin.
 		if (transforms.length < visible.size()) transforms = new DynamicGpuData.Transform[visible.size() * 2];
 		for (int level = 0; level < levels.length; level++) {
-			levels[level].identity().m01(near).m02(world.radius)
+			levels[level].identity().m01(edge).m02(world.radius)
 				.m10(fog.environmentalStart).m11(fog.environmentalEnd).m12(sx).m13(sy).m33(eastLight);
 		}
 		submittedNodes.clear();
@@ -306,7 +311,7 @@ public final class NativeRenderer {
 			float half = size * 0.5f;
 			float dx = Math.abs(x + half), dz = Math.abs(z + half);
 			// Unbuilt vanilla columns keep their distant terrain until the real mesh arrives.
-			if (node.insideHandoff(dx + half, dz + half, pos.y, near) && mask.covers(key)) continue;
+			if (node.insideHandoff(dx + half, dz + half, pos.y, edge) && mask.covers(key)) continue;
 			if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
 			int used = node.bounds.select(ranges, frustum, x, y, z, false);
 			node.submitted = FaceBounds.skips(ranges, used, skip);
