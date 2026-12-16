@@ -41,15 +41,17 @@ final class HandoffMask implements AutoCloseable {
 		this.bands.remove(pos.pack());
 	}
 
-	void update(Minecraft mc, Vec3 camera, int near) {
+	/** Track every column out to vanilla's render distance, so distant terrain yields to the
+	 * columns that are actually built instead of to a fixed circle. */
+	void update(Minecraft mc, Vec3 camera, int range) {
 		Arrays.fill(this.cells, (byte) 0);
 		this.readyColumns = 0;
 		var level = mc.level;
 		if (level != null) {
 			int cx = (int) Math.floor(camera.x) >> 4, cz = (int) Math.floor(camera.z) >> 4;
-			// Include every column the handoff sphere can reach.
-			int reach = Math.min(SIZE / 2 - 1, (near >> 4) + 2);
-			double limit = (near + 23.0) * (near + 23.0);
+			// The shader samples the mask up to range + 8 blocks. Cover every column it can reach.
+			int reach = Math.min(SIZE / 2 - 1, (range >> 4) + 2);
+			double limit = (range + 24.0) * (range + 24.0);
 			for (int dz = -reach; dz <= reach; dz++) {
 				for (int dx = -reach; dx <= reach; dx++) {
 					int x = cx + dx, z = cz + dz;
