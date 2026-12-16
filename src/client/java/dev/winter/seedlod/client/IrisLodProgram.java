@@ -201,6 +201,8 @@ final class IrisLodProgram implements AutoCloseable {
 		ImmediateState.temporarilyIgnorePass = true;
 		try (var pass = (WorldPassCommands)Iris.getRenderBackend().createRenderPass(name, pipeline.framebuffer(), target.getColorViews(), depth, viewport)) {
 			pass.setIndexBuffer(buffer, indices.type());
+			// Views belong to this pass. A whole buffer needs no range support or copy on GL.
+			MeshArena.Heap bound = null;
 			for (var node : visible) {
 				float x = (float)(node.key.blockX() - pos.x), z = (float)(node.key.blockZ() - pos.z);
 				float y = (float)(node.minY - pos.y);
@@ -217,9 +219,13 @@ final class IrisLodProgram implements AutoCloseable {
 					if (used == 0) continue;
 				}
 				uniforms.set3f("modelOffset", x, y, z);
-				uniforms.set1i("uSkyLight", (1 << node.key.level()) | (NativeRenderer.terrain.ambientOcclusion ? 32 : 0));
+				uniforms.set1i("uSkyLight", (1 << node.key.level()) | (NativeRenderer.terrain.ambientOcclusion ? 32 : 0)
+					| node.faces.unit() << 6);
 				uniforms.set1i("uBlockLight", water ? 1 : 0);
-				faceView = pass.getTexelBufferView(node.faces.slice(), GpuFormat.RG32_UINT);
+				if (node.faces.heap != bound) {
+					bound = node.faces.heap;
+					faceView = pass.getTexelBufferView(bound.whole, GpuFormat.RG32_UINT);
+				}
 				pass.bindPipeline(pipeline);
 				for (int i = 0; i < used; i += 2) {
 					int count = ranges[i + 1] - ranges[i];

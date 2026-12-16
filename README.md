@@ -44,7 +44,8 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
   GPU (up to 32 MiB) so moving back and forth doesn't regenerate them. Workers build the closest areas
   first and favor terrain in front of the camera.
 - Use `/seedlod status` for queued work, GPU mesh memory, the column cache, draw calls and GPU sampling
-  counts. Use `/seedlod regen` to rebuild terrain in range from the seed.
+  counts. Meshes share 32 MiB GPU buffers. The GPU figure counts whole buffers, including free space.
+  Use `/seedlod regen` to rebuild terrain in range from the seed.
 
 ### CPU SIMD on ARM64 and x86-64
 
