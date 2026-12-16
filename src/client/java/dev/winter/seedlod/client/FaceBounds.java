@@ -1,5 +1,6 @@
 package dev.winter.seedlod.client;
 
+import java.nio.IntBuffer;
 import org.joml.FrustumIntersection;
 
 /** Conservative local bounds for contiguous groups of faces within a directional bucket. */
@@ -15,27 +16,32 @@ final class FaceBounds {
 	private final int[] bounds;
 
 	FaceBounds(int[] words, int[] ends, int step) {
+		this(IntBuffer.wrap(words), ends, step);
+	}
+
+	// Reads the packed mesh in place, including a worker's direct upload block.
+	FaceBounds(IntBuffer words, int[] ends, int step) {
 		this.ends = ends;
 		this.bounds = new int[ends.length * 3];
 		int start = 0;
 		for (int i = 0; i < ends.length; i++) {
 			int x0 = 64, x1 = 0, z0 = 64, z1 = 0, y0 = 4096, y1 = 0;
 			for (; start < ends[i]; start++) {
-				int p = words[start * 2], q = words[start * 2 + 1];
+				int p = words.get(start * 2), q = words.get(start * 2 + 1);
 				int x = p & 63, z = p >>> 6 & 63, y = p >>> 12 & 4095;
 				int side = p >>> 24 & 7;
 				int w = 1, d = 1, down = 0, up = 0;
 				if (side == 0 || side == 5) {
 					w += q & 63;
 					d += q >>> 6 & 63;
-					if (side == 0 && words[(q >>> 12) * 2] >>> 24 == TerrainModels.WATER)
+					if (side == 0 && words.get((q >>> 12) * 2) >>> 24 == TerrainModels.WATER)
 						down = Math.max(1, p >>> 27);
 				} else if (side <= 4) {
 					down = q & 4095;
 					if (side <= 2) d += p >>> 27;
 					else w += p >>> 27;
 				} else if (side == 7) {
-					int n = words[(q >>> 12) * 2 + 1] >>> 16 & 7;
+					int n = words.get((q >>> 12) * 2 + 1) >>> 16 & 7;
 					if (n >= 4) d += q & 63;
 					else w += q & 63;
 					if (n < 2) d += q >>> 6 & 63;

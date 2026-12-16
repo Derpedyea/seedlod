@@ -4,6 +4,8 @@ import dev.winter.seedlod.client.TerrainModels.Face;
 import dev.winter.seedlod.gen.Tile;
 import dev.winter.seedlod.gen.WorldgenView;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 import java.util.Arrays;
 import net.minecraft.core.Direction;
 import net.minecraft.tags.BlockTags;
@@ -11,6 +13,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Worker-local mesh. Two uints per face instance plus a palette of tinted sprites and baked geometry.
@@ -46,14 +49,18 @@ final class SurfaceMesh {
 	private int count;
 	private final byte[] facing = new byte[MAX_WORDS / 2];
 	private final FaceRuns runs = new FaceRuns();
+	private final MeshBlocks blocks;
+	private static final IntBuffer EMPTY = IntBuffer.allocate(0);
 
-	SurfaceMesh(TerrainModels snapshot, WorldgenView view) {
+	SurfaceMesh(TerrainModels snapshot, WorldgenView view, MeshBlocks blocks) {
+		this.blocks = blocks;
 		this.cover = new GroundCover(view);
 		this.models = snapshot.new Cache();
 		this.palette.defaultReturnValue(-1);
 	}
 
-	record Data(int[] words, int count, int minY, int maxY, int[] ends, FaceBounds bounds) {}
+	/** Words are the packed faces and palette in a pooled block, or null for an empty mesh. */
+	record Data(@Nullable ByteBuffer words, int count, int minY, int maxY, int[] ends, FaceBounds bounds) {}
 
 	Data build(Tile[] group, int floor, int sea, NativeTerrain.Detail detail) {
 		this.originX = group[0].voxelX;
@@ -376,18 +383,21 @@ final class SurfaceMesh {
 			groups[i] = total;
 			total += n;
 		}
-		int[] packed = new int[this.count + this.used];
-		System.arraycopy(this.entries, 0, packed, this.count, this.used);
+		// Write straight into a recycled direct block. The render thread uploads it as is.
+		int length = this.count + this.used;
+		ByteBuffer block = length == 0 ? null : this.blocks.acquire(length * Integer.BYTES);
+		IntBuffer packed = block == null ? EMPTY : block.limit(length * Integer.BYTES).asIntBuffer();
+		packed.put(this.count, this.entries, 0, this.used);
 		int base = (this.count / 2) << 12;
 		for (int i = 0; i < this.count; i += 2) {
 			int bucket = this.facing[i / 2];
 			int dest = 2 * groups[bucket * FaceBounds.GROUPS + FaceBounds.group(this.words[i])]++;
-			packed[dest] = this.words[i];
-			packed[dest + 1] = this.words[i + 1] + base;
+			packed.put(dest, this.words[i]);
+			packed.put(dest + 1, this.words[i + 1] + base);
 		}
 		for (int side = 1; side <= 5; side++) ends[side] = groups[side * FaceBounds.GROUPS - 1];
 		ends[0] = groups[FaceBounds.WATER * FaceBounds.GROUPS - 1]; // start of water
-		return new Data(packed, this.count / 2, floor, floor + height, ends, new FaceBounds(packed, groups, step));
+		return new Data(block, this.count / 2, floor, floor + height, ends, new FaceBounds(packed, groups, step));
 	}
 
 	private static final class MeshFull extends RuntimeException {}

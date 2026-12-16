@@ -25,13 +25,16 @@ void main() {
     if (index >= int(TextureMat[2].x)) index += int(TextureMat[2].y);
     if (index >= int(TextureMat[2].z)) index += int(TextureMat[2].w);
     if (index >= int(TextureMat[3].x)) index += int(TextureMat[3].y);
-    uvec2 face = texelFetch(Faces, index).xy;
+    // Meshes share large texel buffers. Flag bits 3+ hold this mesh's offset in 32-texel units.
+    int flags = int(TextureMat[3].z);
+    int base = (flags >> 3) << 5;
+    uvec2 face = texelFetch(Faces, base + index).xy;
     uint side = (face.x >> 24u) & 7u;
-    int entry = int(face.y >> 12u);
+    int entry = base + int(face.y >> 12u);
     uvec2 style = texelFetch(Faces, entry).xy;
     material = int(style.x >> 24u);
     float stepSize = TextureMat[0].x;
-    bool smoothLight = (int(TextureMat[3].z) & 2) != 0;
+    bool smoothLight = (flags & 2) != 0;
     vec3 p = vec3(float(face.x & 63u), float((face.x >> 12u) & 4095u), float((face.x >> 6u) & 63u));
     float shading = float(style.y & 255u) * 0.01;
     uint blockLight = 0u, skyLight = 15u;

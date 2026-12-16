@@ -37,6 +37,7 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
   immediately over the horizon without a fog fade. The saved fade setting stays unchanged.
   This costs two extra color and depth targets. Rapid motion can briefly expose inaccurate edges.
 - Use `/seedlod status` for queued work, GPU mesh memory, draw calls and GPU sampling counts.
+  Meshes share 32 MiB GPU buffers. The GPU figure counts whole buffers, including free space.
   Use `/seedlod regen` to rebuild terrain in range.
 
 ### CPU SIMD on ARM64 and x86-64

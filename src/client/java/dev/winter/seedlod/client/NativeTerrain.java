@@ -1,13 +1,9 @@
 package dev.winter.seedlod.client;
 
-import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import dev.winter.seedlod.SeedLod;
 import dev.winter.seedlod.gen.Niceness;
 import dev.winter.seedlod.gen.TileGen;
 import dev.winter.seedlod.gen.WorldgenView;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -23,7 +19,6 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
-import org.lwjgl.system.MemoryUtil;
 
 /** Camera-relative quadtree. Only the render thread owns the tree and GPU objects. */
 final class NativeTerrain implements AutoCloseable {
@@ -47,10 +42,11 @@ final class NativeTerrain implements AutoCloseable {
 	private final List<Thread> workers = new ArrayList<>();
 	private volatile boolean closed;
 	private int anchorX, anchorZ, revision;
-	private long gpuBytes, uploaded, gpuGrids;
+	private long uploaded, gpuGrids;
 	long sceneVersion;
 	private long nativeSelection = -1;
-	private final ByteBuffer staging = MemoryUtil.memAlloc(SurfaceMesh.MAX_WORDS * Integer.BYTES).order(ByteOrder.nativeOrder());
+	private final MeshBlocks blocks = new MeshBlocks();
+	private final MeshArena arena = new MeshArena();
 
 	record Key(int level, int x, int z) {
 		int size() { return SurfaceMesh.SIDE << this.level; }
@@ -71,7 +67,7 @@ final class NativeTerrain implements AutoCloseable {
 		boolean resident;
 		volatile Detail detail;
 		boolean upgrading;
-		@Nullable GpuBuffer faces;
+		@Nullable MeshArena.Slot faces;
 		int minY, maxY, count, submitted;
 		int[] ends;
 		FaceBounds bounds;
@@ -87,6 +83,7 @@ final class NativeTerrain implements AutoCloseable {
 		void retire() {
 			this.obsolete = true;
 			if (this.faces != null) this.faces.close();
+			this.faces = null;
 		}
 	}
 
@@ -120,7 +117,7 @@ final class NativeTerrain implements AutoCloseable {
 
 	private void work() {
 		Niceness.lowerCurrentThread(10);
-		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view);
+		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.blocks);
 		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(this.config.biomeBlend)
 				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain)) {
 			while (!this.closed) {
@@ -251,7 +248,6 @@ final class NativeTerrain implements AutoCloseable {
 		}
 		this.nodes.values().removeIf(node -> {
 			if (node.revision == this.revision) return false;
-			if (node.faces != null) this.gpuBytes -= node.faces.size();
 			node.retire();
 			return true;
 		});
@@ -275,40 +271,7 @@ final class NativeTerrain implements AutoCloseable {
 			this.plannedPixels = pixelsPerBlock * 1.08;
 			replan(camera);
 		}
-		// Keep the same geometry for the second half of a refresh. A teleport or
-		// distance change still replans immediately and invalidates the partial image.
-		int budget = deferUploads ? 0 : UPLOAD_BUDGET;
-		for (int i = 0; i < 12 && budget > 0; i++) {
-			Ready item = this.ready.poll();
-			if (item == null) break;
-			Node node = item.node;
-			if (node.obsolete) continue;
-			if (node.faces != null) {
-				this.gpuBytes -= node.faces.size();
-				node.faces.close();
-				node.faces = null;
-			}
-			node.upgrading = node.detail != item.detail;
-			if (node.upgrading) this.jobs.add(node);
-			int[] words = item.mesh.words();
-			node.count = item.mesh.count();
-			node.ends = item.mesh.ends();
-			node.bounds = item.mesh.bounds();
-			node.minY = item.mesh.minY();
-			node.maxY = item.mesh.maxY();
-			if (words.length != 0) {
-				int bytes = words.length * Integer.BYTES;
-				this.staging.clear().limit(bytes);
-				this.staging.asIntBuffer().put(words);
-				node.faces = RenderSystem.getDevice().createBuffer(() -> "Seed LOD faces", GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER, this.staging);
-				this.gpuBytes += bytes;
-				budget -= bytes;
-			}
-			node.resident = true;
-			this.gpuGrids += item.grids;
-			this.uploaded++;
-			this.sceneVersion++;
-		}
+		upload(deferUploads);
 		// Native chooses the finest complete subtree until a mesh arrives or we
 		// replan. Frustum and handoff tests still use the current pose at draw time.
 		if (Double.isInfinite(pixelsPerBlock)) {
@@ -318,6 +281,47 @@ final class NativeTerrain implements AutoCloseable {
 			nativeSelection = sceneVersion;
 		} else {
 			select(visible, camera, pixelsPerBlock);
+		}
+	}
+
+	/**
+	 * Copy bounded work into the shared arena. Buffer writes are illegal inside a render pass,
+	 * so only call this before or after the world passes. Keep the same geometry for the second
+	 * half of a refresh. A teleport or distance change still replans and invalidates that image.
+	 */
+	void upload(boolean defer) {
+		int budget = defer ? 0 : UPLOAD_BUDGET;
+		boolean fence = true;
+		for (int i = 0; i < 12 && budget > 0; i++) {
+			Ready item = this.ready.poll();
+			if (item == null) break;
+			Node node = item.node;
+			var mesh = item.mesh;
+			if (node.obsolete) {
+				this.blocks.release(mesh.words());
+				continue;
+			}
+			if (node.faces != null) {
+				node.faces.close();
+				node.faces = null;
+			}
+			node.upgrading = node.detail != item.detail;
+			if (node.upgrading) this.jobs.add(node);
+			node.count = mesh.count();
+			node.ends = mesh.ends();
+			node.bounds = mesh.bounds();
+			node.minY = mesh.minY();
+			node.maxY = mesh.maxY();
+			if (mesh.words() != null) {
+				budget -= mesh.words().remaining();
+				node.faces = this.arena.upload(mesh.words(), fence);
+				fence = false;
+				this.blocks.release(mesh.words());
+			}
+			node.resident = true;
+			this.gpuGrids += item.grids;
+			this.uploaded++;
+			this.sceneVersion++;
 		}
 	}
 
@@ -352,8 +356,10 @@ final class NativeTerrain implements AutoCloseable {
 	}
 
 	String status() {
-		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU, %d meshes uploaded, %d GPU grids",
-			this.radius / 16, this.nodes.size(), this.jobs.size(), this.gpuBytes / 1048576.0, this.uploaded, this.gpuGrids);
+		// GPU is the reserved arena, so free space between meshes counts too.
+		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU (%.1f MiB meshes in %d buffers), %d meshes uploaded, %d GPU grids",
+			this.radius / 16, this.nodes.size(), this.jobs.size(), this.arena.reserved() / 1048576.0, this.arena.used() / 1048576.0,
+			this.arena.heaps(), this.uploaded, this.gpuGrids);
 	}
 
 	@Override public void close() {
@@ -364,7 +370,8 @@ final class NativeTerrain implements AutoCloseable {
 		this.pendingCaptures.clear();
 		this.jobs.clear();
 		this.ready.clear();
-		MemoryUtil.memFree(this.staging);
 		SeedLod.LOG.info("Seed LOD stopped, {}", status());
+		this.arena.close();
+		this.blocks.clear();
 	}
 }
