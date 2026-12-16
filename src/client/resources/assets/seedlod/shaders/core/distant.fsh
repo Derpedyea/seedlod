@@ -9,8 +9,10 @@ layout(location = 1) in vec3 surface;
 layout(location = 2) in vec2 tileUv;
 layout(location = 3) flat in int material;
 layout(location = 4) flat in vec4 bounds;
+layout(location = 5) in vec2 handoffXZ;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D Atlas;
+uniform sampler2D Handoff;
 
 #ifdef PACK_SKY
 uniform sampler2D Sky;
@@ -34,9 +36,12 @@ void main() {
     float distanceXZ = length(relativePosition.xz);
     float nearEdge = TextureMat[0].y;
     float radius = TextureMat[0].z;
-    // Only nearby sections can be assumed present. The horizon limit stays horizontal.
+    // Yield to nearby vanilla columns once their sections are built. Until then the
+    // distant mesh fills the gap instead of exposing the sky. The horizon limit stays horizontal.
     float dist = length(relativePosition);
-    if (dist < nearEdge || distanceXZ > radius) discard;
+    // 1 means every visible section is built, 0.5 only the water surface.
+    float built = texelFetch(Handoff, ivec2(floor(handoffXZ / 16.0)) & 127, 0).r;
+    if (dist < nearEdge && (built > 0.75 || built > 0.25 && material >= 16) || distanceXZ > radius) discard;
     if (material < 16 && material != 2 && texel.a < 0.5) discard;
     vec3 color = texel.rgb * surface;
     float coverage = 1.0;

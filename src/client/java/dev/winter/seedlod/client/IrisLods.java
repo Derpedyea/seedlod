@@ -181,7 +181,7 @@ public final class IrisLods implements AutoCloseable {
 			int size = node.key.size();
 			float farX = Math.max(Math.abs(x), Math.abs(x + size));
 			float farZ = Math.max(Math.abs(z), Math.abs(z + size));
-			return node.insideHandoff(farX, farZ, pos.y, near)
+			return node.insideHandoff(farX, farZ, pos.y, near) && NativeRenderer.mask.covers(node.key)
 				|| !frustum.testAab(x, (float)(node.minY - pos.y), z, x + size, (float)(node.maxY - pos.y), z + size)
 				|| node.key.distance(pos.x, pos.z) > world.radius;
 		});
