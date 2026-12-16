@@ -20,6 +20,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.LongAdder;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 
@@ -135,6 +136,10 @@ final class NativeTerrain implements AutoCloseable {
 		}
 	}
 
+	// Worker time per phase for /seedlod status, so a slow fill can be attributed to a stage.
+	private final LongAdder genNanos = new LongAdder(), meshNanos = new LongAdder(), diskNanos = new LongAdder(),
+		blockedNanos = new LongAdder(), generated = new LongAdder();
+
 	private void work() {
 		Niceness.lowerCurrentThread(10);
 		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.blocks);
@@ -154,14 +159,19 @@ final class NativeTerrain implements AutoCloseable {
 					// Detail, leaves and model changes only need a new mesh. Generate on a miss in both caches.
 					ColumnSlab slab = this.slabs.get(key);
 					if (slab == null) {
+						long start = System.nanoTime();
 						DiskCache disk = disk();
 						slab = disk != null ? disk.read(key) : null;
+						long read = System.nanoTime();
+						this.diskNanos.add(read - start);
 						if (slab == null) {
 							try {
 								slab = columns.build(gen.generateGroup(key.level, key.x, key.z), this.view.defaultBlock);
 							} finally {
 								gen.trimBuffers();
 							}
+							this.genNanos.add(System.nanoTime() - read);
+							this.generated.increment();
 							if (disk != null) disk.write(key, slab);
 						}
 						this.slabs.put(key, slab);
@@ -169,8 +179,12 @@ final class NativeTerrain implements AutoCloseable {
 					if (!node.obsolete && !this.closed) {
 						if (mesher.snapshot != this.models) mesher = new SurfaceMesh(this.models, this.view, this.blocks);
 						Detail detail = node.detail;
+						long start = System.nanoTime();
 						var mesh = mesher.build(slab, this.view.minY, this.view.seaLevel, detail);
+						long built = System.nanoTime();
+						this.meshNanos.add(built - start);
 						this.ready.put(new Ready(node, mesh, detail, mesher.snapshot, gen.gpuGrids() - before));
+						this.blockedNanos.add(System.nanoTime() - built);
 					}
 				} catch (RuntimeException error) {
 					SeedLod.LOG.error("Seed LOD couldn't build {}", key, error);
@@ -180,6 +194,7 @@ final class NativeTerrain implements AutoCloseable {
 			Thread.currentThread().interrupt();
 		}
 	}
+
 
 	// Wait once for the key so the first nodes can come from disk. A slow open only delays the cache.
 	private @Nullable DiskCache disk() throws InterruptedException {
@@ -267,6 +282,8 @@ final class NativeTerrain implements AutoCloseable {
 
 	// Lower runs first. Coarse levels lead so the horizon fills quickly, work ahead of the camera
 	// leads work behind it, and a cached re-mesh goes before generation at a similar distance.
+	private static final double UPDATE_COST = 1e7;
+
 	private double cost(Node node) {
 		Aim aim = this.aim;
 		Key key = node.key;
@@ -275,7 +292,10 @@ final class NativeTerrain implements AutoCloseable {
 		double length = Math.sqrt(cx * cx + cz * cz);
 		double facing = length < half || aim.dx == 0 && aim.dz == 0 ? 1 : (cx * aim.dx + cz * aim.dz) / length;
 		double cost = key.distance(aim.x, aim.z) * (1.5 - 0.5 * facing) + (ROOT - key.level) * 160;
-		return this.slabs.contains(key) ? cost * 0.5 : cost;
+		if (this.slabs.contains(key)) cost *= 0.5;
+		// A visible node only needs an update. Streamed chunks arrive over many ticks, so waiting
+		// behind first-time work merges them into one remesh instead of one per arrival.
+		return node.resident ? cost + UPDATE_COST : cost;
 	}
 
 	// Re-rank queued work after a real move or turn, not on every frame.
@@ -460,8 +480,6 @@ final class NativeTerrain implements AutoCloseable {
 				node.faces.close();
 				node.faces = null;
 			}
-			node.queued = node.detail != item.detail;
-			if (node.queued) this.jobs.add(node);
 			node.count = mesh.count();
 			node.ends = mesh.ends();
 			node.bounds = mesh.bounds();
@@ -474,6 +492,9 @@ final class NativeTerrain implements AutoCloseable {
 				this.blocks.release(mesh.words());
 			}
 			node.resident = true;
+			// Ranked as an update only now that the node is resident.
+			node.queued = node.detail != item.detail;
+			if (node.queued) this.jobs.add(node);
 			this.gpuGrids += item.grids;
 			this.uploaded++;
 			this.sceneVersion++;
@@ -514,7 +535,9 @@ final class NativeTerrain implements AutoCloseable {
 		// GPU is the reserved arena, so free space between meshes counts too.
 		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU (%.1f MiB meshes in %d buffers), %d meshes uploaded, %d GPU grids, %d retained, %s, %s",
 			this.radius / 16, this.nodes.size(), this.jobs.size(), this.arena.reserved() / 1048576.0, this.arena.used() / 1048576.0,
-			this.arena.heaps(), this.uploaded, this.gpuGrids, this.retained.size(), this.slabs.status(), diskStatus());
+			this.arena.heaps(), this.uploaded, this.gpuGrids, this.retained.size(), this.slabs.status(), diskStatus())
+			+ String.format(", workers %d generated in %.1f s, mesh %.1f s, disk %.1f s, blocked %.1f s", this.generated.sum(),
+				this.genNanos.sum() / 1e9, this.meshNanos.sum() / 1e9, this.diskNanos.sum() / 1e9, this.blockedNanos.sum() / 1e9);
 	}
 
 	private String diskStatus() {
