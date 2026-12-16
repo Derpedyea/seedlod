@@ -4,7 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.api.textures.GpuTextureView;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import net.minecraft.client.Minecraft;
@@ -19,33 +19,52 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Chunk columns whose vanilla sections are meshed. Inside the handoff, distant terrain
  * yields only to these columns, so unbuilt chunks never open a hole to the sky.
- * A column whose water surface is built but whose seabed is not keeps only its distant floor. */
+ * A column whose water surface is built but whose seabed is not keeps only its distant floor.
+ * Vanilla and Sodium never build sections their occlusion culling rejects, so a column whose
+ * surface is built stops waiting for the rest once no section has been built for a while. */
 final class HandoffMask implements AutoCloseable {
 	/** Toroidal size in chunks. It must exceed the handoff diameter at the maximum render distance. */
 	static final int SIZE = 128;
 	private final byte[] cells = new byte[SIZE * SIZE];
 	private final byte[] uploaded = new byte[SIZE * SIZE];
 	static final byte BUILT = (byte) 255, WATER = (byte) 128;
-	// Packed water, lowest and highest section of each column's visible band, cached until unload.
-	private final Long2IntOpenHashMap bands = new Long2IntOpenHashMap();
+	/** Ticks without a newly built section before a column with a built surface stops waiting. */
+	static final int STALL_TICKS = 60;
+	// Each loaded column's visible band and build progress, cached until unload.
+	private final Long2ObjectOpenHashMap<Column> columns = new Long2ObjectOpenHashMap<>();
 	private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 	private @Nullable GpuTexture texture;
 	private @Nullable GpuTextureView view;
 	private final ByteBuffer staging = MemoryUtil.memAlloc(SIZE * SIZE);
 	private boolean dirty = true;
-	int readyColumns;
+	int readyColumns, stalledColumns;
+	private long tick;
+
+	/** Water, lowest and highest section of the sampled surface. Progress is the last band's
+	 * built count and the tick it last changed. */
+	private static final class Column {
+		final int water, low, high;
+		int bandLow = Integer.MIN_VALUE, bandHigh, built = -1;
+		long since;
+		Column(int water, int low, int high) {
+			this.water = water;
+			this.low = low;
+			this.high = high;
+		}
+	}
 	/** Changes whenever any column changes state, so a cached image never mixes two masks. */
 	long version;
 
 	void unload(ChunkPos pos) {
-		this.bands.remove(pos.pack());
+		this.columns.remove(pos.pack());
 	}
 
 	/** Track every column out to vanilla's render distance, so distant terrain yields to the
 	 * columns that are actually built instead of to a fixed circle. */
 	void update(Minecraft mc, Vec3 camera, int range) {
 		Arrays.fill(this.cells, (byte) 0);
-		this.readyColumns = 0;
+		this.readyColumns = this.stalledColumns = 0;
+		this.tick++;
 		var level = mc.level;
 		if (level != null) {
 			int cx = (int) Math.floor(camera.x) >> 4, cz = (int) Math.floor(camera.z) >> 4;
@@ -58,7 +77,7 @@ final class HandoffMask implements AutoCloseable {
 					int x = cx + dx, z = cz + dz;
 					double ox = (x << 4) + 8 - camera.x, oz = (z << 4) + 8 - camera.z;
 					if (ox * ox + oz * oz > limit) continue;
-					byte state = underground ? band(level, x, z) == Integer.MIN_VALUE ? 0 : BUILT : state(mc, level, x, z);
+					byte state = underground ? column(level, x, z) == null ? 0 : BUILT : state(mc, level, x, z, cx, cz);
 					this.cells[(x & SIZE - 1) + SIZE * (z & SIZE - 1)] = state;
 					if (state == BUILT) this.readyColumns++;
 				}
@@ -81,38 +100,55 @@ final class HandoffMask implements AutoCloseable {
 		return camera.y < chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x & 15, z & 15);
 	}
 
-	private byte state(Minecraft mc, ClientLevel level, int x, int z) {
-		int band = band(level, x, z);
-		if (band == Integer.MIN_VALUE) return 0;
-		int water = (byte) (band >> 24), low = (byte) (band >> 16), high = (byte) (band >> 8);
-		// A plateau exposes its cliff walls down to the lower neighbouring surface.
+	private byte state(Minecraft mc, ClientLevel level, int x, int z, int cameraX, int cameraZ) {
+		Column column = column(level, x, z);
+		if (column == null) return 0;
+		int low = column.low, high = column.high;
+		// A plateau exposes its cliff walls down to the lower neighbouring surface. Only walls
+		// facing the camera can be seen. Culling never builds the others.
 		for (int side = 0; side < 4; side++) {
-			int neighbour = band(level, x + (side == 0 ? 1 : side == 1 ? -1 : 0), z + (side == 2 ? 1 : side == 3 ? -1 : 0));
-			if (neighbour != Integer.MIN_VALUE) low = Math.min(low, (byte) (neighbour >> 16));
+			boolean facing = side == 0 ? cameraX > x : side == 1 ? cameraX < x : side == 2 ? cameraZ > z : cameraZ < z;
+			if (!facing) continue;
+			Column neighbour = column(level, x + (side == 0 ? 1 : side == 1 ? -1 : 0), z + (side == 2 ? 1 : side == 3 ? -1 : 0));
+			if (neighbour != null) low = Math.min(low, neighbour.low);
 		}
-		boolean all = true;
-		for (int section = low; section <= high && all; section++) all = built(mc, x, section, z);
-		if (all) return BUILT;
-		return water != Byte.MIN_VALUE && built(mc, x, water, z) ? WATER : 0;
+		int built = 0;
+		for (int section = low; section <= high; section++) if (built(mc, x, section, z)) built++;
+		// Any change restarts the wait, including sections vanilla drops after the camera moves away.
+		if (low != column.bandLow || high != column.bandHigh || built != column.built) {
+			column.bandLow = low;
+			column.bandHigh = high;
+			column.built = built;
+			column.since = this.tick;
+		}
+		if (built == high - low + 1) return BUILT;
+		boolean water = column.water != Byte.MIN_VALUE && built(mc, x, column.water, z);
+		// Occlusion culling skips sections hidden behind terrain, and neither renderer builds them.
+		// Waiting forever would leave distant water over built vanilla seabed.
+		if (built(mc, x, high, z) && (water || column.water == Byte.MIN_VALUE) && this.tick - column.since >= STALL_TICKS) {
+			this.stalledColumns++;
+			return BUILT;
+		}
+		return water ? WATER : 0;
 	}
 
 	private boolean built(Minecraft mc, int x, int section, int z) {
 		return mc.levelRenderer.isSectionCompiledAndVisible(this.cursor.set(x << 4, section << 4, z << 4), 0);
 	}
 
-	private int band(ClientLevel level, int x, int z) {
+	private @Nullable Column column(ClientLevel level, int x, int z) {
 		long key = ChunkPos.pack(x, z);
-		int band = this.bands.getOrDefault(key, Integer.MIN_VALUE);
-		if (band != Integer.MIN_VALUE) return band;
+		Column column = this.columns.get(key);
+		if (column != null) return column;
 		LevelChunk chunk = level.getChunkSource().getChunkNow(x, z);
-		if (chunk == null || chunk.isEmpty()) return Integer.MIN_VALUE;
-		band = band(chunk);
-		this.bands.put(key, band);
-		return band;
+		if (chunk == null || chunk.isEmpty()) return null;
+		column = column(chunk);
+		this.columns.put(key, column);
+		return column;
 	}
 
 	// Sample the top surface and any seabed below it. Underground sections can stay unbuilt.
-	private int band(LevelChunk chunk) {
+	private Column column(LevelChunk chunk) {
 		int low = Integer.MAX_VALUE, high = Integer.MIN_VALUE, water = Integer.MIN_VALUE;
 		int baseX = chunk.getPos().getMinBlockX(), baseZ = chunk.getPos().getMinBlockZ();
 		for (int i = 0; i < 25; i++) {
@@ -125,10 +161,7 @@ final class HandoffMask implements AutoCloseable {
 			low = Math.min(low, bottom);
 			high = Math.max(high, top);
 		}
-		// Sections fit in a byte for any vanilla build height. The low bit keeps a band from
-		// matching the missing-entry sentinel.
-		int waterSection = water == Integer.MIN_VALUE ? Byte.MIN_VALUE : water >> 4;
-		return (waterSection & 255) << 24 | (low >> 4 & 255) << 16 | (high >> 4 & 255) << 8 | 1;
+		return new Column(water == Integer.MIN_VALUE ? Byte.MIN_VALUE : water >> 4, low >> 4, high >> 4);
 	}
 
 	boolean covers(NativeTerrain.Key key) {
@@ -168,7 +201,7 @@ final class HandoffMask implements AutoCloseable {
 		if (this.texture != null) this.texture.close();
 		this.view = null;
 		this.texture = null;
-		this.bands.clear();
+		this.columns.clear();
 		Arrays.fill(this.cells, (byte) 0);
 		Arrays.fill(this.uploaded, (byte) 0);
 		this.dirty = true;
