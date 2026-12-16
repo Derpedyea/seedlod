@@ -17,7 +17,8 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
 - Near the edge of the vanilla view, workers collect Minecraft's baked model faces for exposed blocks. Stairs,
   roofs, fences and trees keep their geometry. The shader uses atlas textures, biome colors, corner
   shading and block emission. Adjacent full faces can share a rectangle when their baked textures,
-  tint and shading match. Reloading resource packs rebuilds the meshes.
+  tint and shading match. Reloading resource packs (F3+T) rebuilds the meshes from cached columns
+  without generating the terrain again.
 - Smooth Lighting controls corner shadows on detailed models and distant terrain, including cliff
   faces and treetops. Cutout Leaves keeps holes and interior leaf faces in the nearby model meshes.
   Changing it replaces just those meshes in the background. Coarser crowns stay solid for coverage.
@@ -36,8 +37,24 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
   reproject the image between refreshes. Larger movements trigger a redraw. New chunks appear
   immediately over the horizon without a fog fade. The saved fade setting stays unchanged.
   This costs two extra color and depth targets. Rapid motion can briefly expose inaccurate edges.
-- Use `/seedlod status` for queued work, GPU mesh memory, draw calls and GPU sampling counts.
-  Use `/seedlod regen` to rebuild terrain in range.
+- Workers keep a compact copy of each generated area's surface columns, up to 96 MiB by default
+  (`-Dseedlod.slabCacheMiB`, at most 1/16 of the heap). Chunk snapshots, Cutout Leaves and resource
+  reloads then rebuild only the meshes. Areas evicted from the cache are generated again.
+- Terrain generated from the seed is also saved to disk, so rejoining a world, changing dimension or
+  restarting the game loads it instead of generating it again. The cache lives in
+  `<game folder>/seedlod/cache/<world or server>/<dimension>/<key>/`. Folder names are hashes and don't
+  contain the save name or server address. The key covers the seed, generator, data packs, every loaded
+  mod and its version, and the `distantMode`, `structures`, `biomeBlend` and `gpuTerrain` settings, so any
+  change starts a new folder instead of loading mismatched terrain. Damaged files are detected and
+  regenerated. The cache is limited to 1 GiB in total (`-Dseedlod.diskCacheMiB`), and the least recently
+  used regions are removed first. Chunk snapshots are never written. `/seedlod regen` deletes the
+  current world's folder. Delete `seedlod/cache` to clear everything, or set `diskCache` to false.
+- Finer levels stay loaded slightly past their switch distance, and recently dropped meshes stay on the
+  GPU (up to 32 MiB) so moving back and forth doesn't regenerate them. Workers build the closest areas
+  first and favor terrain in front of the camera.
+- Use `/seedlod status` for queued work, GPU mesh memory, the column and disk caches, draw calls and GPU
+  sampling counts. Meshes share 32 MiB GPU buffers. The GPU figure counts whole buffers, including free
+  space. Use `/seedlod regen` to rebuild terrain in range from the seed.
 
 ### CPU SIMD on ARM64 and x86-64
 
@@ -120,7 +137,8 @@ only starts if a test tile matches the server's exactly. Players without the mod
 Also in game: Mod Menu → Seed LOD (needs Cloth Config). The built-in renderer and Voxy apply changes right away. DH picks them up on world load.
 
 - `nativeDistance` sets the built-in render radius in chunks, from 32 to 256 (default 128).
-- `threads`: generation threads, 0 = half the cores minus one. They run at a lower OS priority on Linux.
+- `threads`: generation threads. 0 uses half the cores minus one, with at most one thread per 2 GB of heap
+  (1 GB for the built-in renderer). Threads run at a lower OS priority on Linux.
 - `gpuTerrain` (experimental, off by default) uses an OpenCL 1.2 GPU for Overworld terrain noise at 2, 4 and 8
   blocks per voxel. Workers sample climate and surface materials while the GPU computes density. The smallest
   corner grids stay on CPU. Fast and Fastest also batch 16-block columns for GPU sampling. Unsupported
@@ -141,6 +159,7 @@ Also in game: Mod Menu → Seed LOD (needs Cloth Config). The built-in renderer 
   smoother from afar and grainier up close. Applies to newly generated terrain; `/seedlod regen` redoes the rest.
 - `structures`: place surface structures in distant terrain (default true). Applies to newly generated terrain;
   `/seedlod regen` redoes the rest.
+- `diskCache`: save terrain the built-in renderer generates from the seed under `seedlod/cache` (default true).
 
 ## Voxy commands
 

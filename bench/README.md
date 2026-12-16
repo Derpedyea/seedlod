@@ -3,7 +3,8 @@
 Use Java 25, Python 3.9+, the build dependencies in the project README and a windowed desktop. Make a vanilla 26.3 default Overworld with seed 42. Close it before running. Point WORLD at that save and SODIUM at the compatible client JAR. Use the same save and JARs each time. The launcher copies the save, enables commands in the copy, and refuses to reuse an output folder.
 
 With Java 25, run `./gradlew -I bench/mesh.gradle checkMesh` to check biome tints, model rectangles, UV rotations,
-water floors and draw ranges without launching a client. Run `python3 -B -m unittest discover -s bench`
+water floors, draw ranges, cached column slabs and the disk cache format (round trips, damaged files,
+key mismatches and the size budget) without launching a client. It also prints stored bytes per slab. Run `python3 -B -m unittest discover -s bench`
 to check the report and water validators.
 
 From the project root, run each client separately.
@@ -88,6 +89,15 @@ Compare mean ms/tile across the same levels and use the inverse ratio for throug
 To run a single sample in a dev world, use Java arguments
 `-Dseedlod.debug=true -Dseedlod.compareSimd=true`
 and run `/seedlodbench run 2 24 1` in the Overworld. This comparison always uses one worker.
+
+The built-in renderer generates tiles without the light array. To check that it changes nothing
+else, start the dev server with `-Dseedlod.debug=true -Dseedlod.compareNative=true` and run
+`/seedlodbench run 0 16 1`. The level is ignored. Each level from 0 to 4 generates 64 groups
+on one worker, first untimed to fill the shared structure cache, then timed with default and native
+generators alternating. It fails unless block states, biomes, tints, column bounds and the
+highest solid voxel all match. The mesher reads only these fields, so its output cannot change.
+The report lists ms per tile, MiB allocated per group and heap kept by each generator after
+the sweep. Add `-Dseedlod.distantMode=FASTEST` or `-Dseedlod.structures=false` for other presets.
 
 The prebuilt libraries come from [perlin.c](../native/perlin.c). To regenerate all six from
 any host with Zig 0.14.1 on PATH, run `python3 native/build.py` and repeat `checkSimd`.

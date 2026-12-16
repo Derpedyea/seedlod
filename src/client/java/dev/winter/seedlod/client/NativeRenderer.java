@@ -85,6 +85,13 @@ public final class NativeRenderer {
 	private static final int[] ranges = new int[FaceBounds.BUCKETS * FaceBounds.GROUPS * 2];
 	private static final int[] skip = new int[6];
 	private static final HorizonCache horizon = new HorizonCache();
+	// Per-level templates are copied per draw. A Transform must own its matrices because
+	// vanilla compares each write with the last one by value.
+	private static final Matrix4f[] levels = new Matrix4f[NativeTerrain.ROOT + 1];
+	private static DynamicGpuData.Transform[] transforms = new DynamicGpuData.Transform[256];
+	static {
+		for (int i = 0; i < levels.length; i++) levels[i] = new Matrix4f();
+	}
 	static final HandoffMask mask = new HandoffMask();
 
 	static void initialize() {
@@ -110,6 +117,8 @@ public final class NativeRenderer {
 					return 1;
 				}))
 				.then(ClientCommands.literal("regen").executes(ctx -> {
+					// Saved slabs for this key would come straight back, so drop them too.
+					if (terrain != null) terrain.clearDisk();
 					stop();
 					ctx.getSource().sendFeedback(Component.literal("Seed LOD: rebuilding native terrain"));
 					return 1;
@@ -139,6 +148,8 @@ public final class NativeRenderer {
 
 	private static void tick(Minecraft mc) {
 		ClientLevel level = mc.level;
+		// A model or resource reload keeps the generated columns and only re-meshes.
+		if (level == active && terrain != null && !currentModels(mc, terrain)) terrain.reload(TerrainModels.capture(mc));
 		if (level == active && (terrain == null || currentModels(mc, terrain))) {
 			if (terrain != null) updateGraphics(mc);
 			return;
@@ -149,7 +160,7 @@ public final class NativeRenderer {
 		if (level == null || !config.enabled || level.dimensionType().hasCeiling()) return;
 		if (!SeedSource.resolve(mc, level, view -> {
 			if (active != level || terrain != null) return;
-			terrain = new NativeTerrain(view, config, TerrainModels.capture(mc), level.getChunkSource());
+			terrain = new NativeTerrain(view, config, TerrainModels.capture(mc), level.getChunkSource(), DiskCache.origin(mc));
 			updateGraphics(mc);
 			SeedLod.LOG.info("Seed LOD native renderer started for {} ({} chunks)", view.dimension.identifier(), config.nativeDistance);
 		})) active = null;
@@ -219,6 +230,8 @@ public final class NativeRenderer {
 	/** Iris replaces opaque programs and skips custom geometry. Composite against the retained
 	 * world depth after the pack finishes, outside shadow renders and before the HUD. */
 	public static void afterWorld(LevelRenderState state, GpuSampler sampler) {
+		// Every world pass has ended here, in every rendering path. Arena writes need that.
+		if (terrain != null && Minecraft.getInstance().level == active) terrain.upload(horizon.pending());
 		if (terrain == null || !shaderPack() || IrisApi.getInstance().isRenderingShadowPass() || IrisLods.active()) return;
 		var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
 		var color = target.getColorTexture();
@@ -253,7 +266,8 @@ public final class NativeRenderer {
 		var pos = part == Part.SECOND ? horizon.position() : camera.pos;
 		if (!camera.initialized || camera.isPanoramicMode) return;
 		int near = handoffDistance(mc);
-		if (!cached) world.update(pos, near, visible, false);
+		// Callers hold a render pass open. Uploads happen in prepare() and afterWorld().
+		if (!cached) world.update(pos, near, visible, true);
 		draws = quads = 0;
 		if (visible.isEmpty() || (camera.fogType != FogType.ATMOSPHERIC && camera.fogType != FogType.NONE)) return;
 		var device = RenderSystem.getDevice();
@@ -269,8 +283,11 @@ public final class NativeRenderer {
 		// Vanilla rotates the sun from east to west. Fade direct light in rain and at night.
 		float eastLight = -(float) Math.sin(sky.sunAngle) * sky.rainBrightness * daylight;
 		// Per-draw parameters share the dynamic uniform ring with vanilla, including the section origin.
-		var transforms = new DynamicGpuData.Transform[visible.size()];
-		Matrix4f[] levels = new Matrix4f[NativeTerrain.ROOT + 1];
+		if (transforms.length < visible.size()) transforms = new DynamicGpuData.Transform[visible.size() * 2];
+		for (int level = 0; level < levels.length; level++) {
+			levels[level].identity().m01(near).m02(world.radius)
+				.m10(fog.environmentalStart).m11(fog.environmentalEnd).m12(sx).m13(sy).m33(eastLight);
+		}
 		submittedNodes.clear();
 		// One flags word shared by both stages. Reuse vanilla's sampler for mip filtering and anisotropy.
 		int flags = (cached ? 1 : 0) | (world.ambientOcclusion ? 2 : 0);
@@ -291,17 +308,13 @@ public final class NativeRenderer {
 			// Unbuilt vanilla columns keep their distant terrain until the real mesh arrives.
 			if (node.insideHandoff(dx + half, dz + half, pos.y, near) && mask.covers(key)) continue;
 			if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
-			Matrix4f params = levels[key.level()];
-			if (params == null) {
-				params = levels[key.level()] = new Matrix4f().m01(near).m02(world.radius)
-					.m10(fog.environmentalStart).m11(fog.environmentalEnd).m12(sx).m13(sy).m33(eastLight);
-			}
 			int used = node.bounds.select(ranges, frustum, x, y, z, false);
 			node.submitted = FaceBounds.skips(ranges, used, skip);
 			if (node.submitted == 0) continue;
-			Matrix4f selected = new Matrix4f(params).m00(key.blockX() & wrap).m03(key.blockZ() & wrap)
+			// Flag bits 0-3, level bits 4-6, then this mesh's arena offset. Under 2^24, so exact as a float.
+			Matrix4f selected = new Matrix4f(levels[key.level()]).m00(key.blockX() & wrap).m03(key.blockZ() & wrap)
 				.m20(skip[0]).m21(skip[1]).m22(skip[2]).m23(skip[3]).m30(skip[4]).m31(skip[5])
-				.m32(flags | key.level() << 4);
+				.m32(flags | key.level() << 4 | node.faces.unit() << 7);
 			transforms[draws] = new DynamicGpuData.Transform(view, light, new Vector3f(x, y, z), selected);
 			submittedNodes.add(node);
 			draws++;
@@ -322,6 +335,7 @@ public final class NativeRenderer {
 		pass.setUniform("Projection", RenderSystem.getProjectionMatrixBuffer());
 		pass.setUniform("Handoff", mask.view(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
 		int balance = 0;
+		MeshArena.Heap bound = null;
 		for (int i = 0; i < draws; i++) {
 			var node = submittedNodes.get(i);
 			// Partition by actual face count. Both passes see the same pose and scene version.
@@ -329,7 +343,11 @@ public final class NativeRenderer {
 			balance += first ? node.submitted : -node.submitted;
 			if (part == Part.FIRST && !first || part == Part.SECOND && first) continue;
 			pass.setUniform("DynamicTransforms", uniforms[i]);
-			pass.setUniform("Faces", node.faces);
+			// Nearby meshes often share a heap. Rebind only when the arena buffer changes.
+			if (node.faces.heap != bound) {
+				bound = node.faces.heap;
+				pass.setUniform("Faces", bound.buffer);
+			}
 			pass.drawIndexed(node.submitted * 6, 1, 0, 0, 0);
 		}
 	}

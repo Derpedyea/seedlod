@@ -63,6 +63,8 @@ public final class TileGen implements AutoCloseable {
 	private DistantMode distantMode = DistantMode.FULL;
 	private boolean plantTrees = true;
 	private boolean placeStructures = true;
+	/** Whether tiles carry the per-voxel light array that only Voxy, DH and the fingerprint read. */
+	private boolean lit = true;
 	/**
 	 * Voxy tints a voxel with one biome's colour, with no blending, so borders show as steps of whole voxels. Each
 	 * column's tint biome is instead read up to this many blocks (plus one voxel) away, at a hashed spot: borders
@@ -173,6 +175,15 @@ public final class TileGen implements AutoCloseable {
 	/** Number of grids actually returned by the GPU, excluding unsupported dimensions and CPU fallbacks. */
 	public long gpuGrids() {
 		return this.fastSurface == null ? 0 : this.fastSurface.gpuGrids;
+	}
+
+	/**
+	 * For the built-in renderer: its mesher reads only states, biomes, tints and column bounds, so tiles skip the
+	 * light array and its writes. Every other field stays identical to the default output.
+	 */
+	public TileGen withNativeOutput() {
+		this.lit = false;
+		return this;
 	}
 
 	/** Whether to place surface structures into generated tiles. */
@@ -323,7 +334,7 @@ public final class TileGen implements AutoCloseable {
 		int voxelMinY = Math.floorDiv(this.view.minY, step);
 		int voxelMaxY = Math.ceilDiv(this.view.minY + this.view.height, step);
 		int voxelsY = voxelMaxY - voxelMinY;
-		Tile tile = new Tile(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, spare, false);
+		Tile tile = new Tile(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, this.lit, spare, false);
 		this.biomeCache.maybeTrim();
 
 		if (this.solid.length < size * size * voxelsY) this.solid = new boolean[size * size * voxelsY];
@@ -700,14 +711,14 @@ public final class TileGen implements AutoCloseable {
 		int prevColTop = tile.colTop[column];
 		tile.colTop[column] = startY;
 		@Nullable BlockState[] states = tile.states;
-		byte[] light = tile.light;
+		byte @Nullable [] light = tile.light;
 
 		// Clear only voxels above startY that might still hold blocks from the recycled spare tile's same column.
 		if (prevColTop > startY) {
 			int from = base + Math.max(0, startY + 1);
 			int to = base + Math.min(voxelsY, prevColTop + 1);
 			Arrays.fill(states, from, to, null);
-			Arrays.fill(light, from, to, (byte) 15);
+			if (light != null) Arrays.fill(light, from, to, (byte) 15);
 		}
 		if (startY < 0) {
 			tile.rockTop[column] = -1;
@@ -735,11 +746,11 @@ public final class TileGen implements AutoCloseable {
 					if (waterHeight == Integer.MIN_VALUE) waterHeight = Math.min(seaLevel, (tile.voxelMinY + y + 1) * step);
 					states[index] = this.view.defaultFluid;
 					// Light at the voxel's top, so the surface voxel is fully lit however coarse the level.
-					light[index] = (byte) Mth.clamp(15 - (waterHeight - (tile.voxelMinY + y + 1) * step), 0, 15);
+					if (light != null) light[index] = (byte) Mth.clamp(15 - (waterHeight - (tile.voxelMinY + y + 1) * step), 0, 15);
 				} else {
 					waterHeight = Integer.MIN_VALUE;
 					states[index] = null;
-					light[index] = 15;
+					if (light != null) light[index] = 15;
 				}
 				continue;
 			}
@@ -763,7 +774,7 @@ public final class TileGen implements AutoCloseable {
 					int from = base + Math.max(0, oldRock + 1);
 					int to = base + y + 1;
 					Arrays.fill(states, from, to, defaultBlock);
-					Arrays.fill(light, from, to, (byte) 0);
+					if (light != null) Arrays.fill(light, from, to, (byte) 0);
 				}
 				tile.rockTop[column] = y;
 				return;
@@ -777,7 +788,7 @@ public final class TileGen implements AutoCloseable {
 				state = fastRule.apply(evalState);
 			}
 			states[index] = state != null ? state : defaultBlock;
-			light[index] = 0;
+			if (light != null) light[index] = 0;
 		}
 		tile.rockTop[column] = -1;
 	}

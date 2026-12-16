@@ -27,6 +27,9 @@ public final class Bench {
 		if (Boolean.getBoolean("seedlod.compareFast")) {
 			return compareFast(view, lvl, Math.floorDiv(firstX, 2), Math.floorDiv(firstZ, 2), Math.max(1, tiles / 2));
 		}
+		if (Boolean.getBoolean("seedlod.compareNative")) {
+			return compareNative(view, centerX, centerZ, Math.max(1, tiles / 2));
+		}
 		if (Boolean.getBoolean("seedlod.compareGpu")) {
 			return compareGpu(view, lvl, Math.floorDiv(firstX, 2), Math.floorDiv(firstZ, 2), Math.max(1, tiles / 2));
 		}
@@ -160,6 +163,72 @@ public final class Bench {
 			&& Arrays.equals(a.biomes, b.biomes) && Arrays.equals(a.tints, b.tints)
 			&& Arrays.equals(a.colTop, b.colTop) && Arrays.equals(a.rockTop, b.rockTop)
 			&& a.maxSolidY == b.maxSolidY;
+	}
+
+	/**
+	 * The built-in renderer's tiles against the default ones at every level: all fields but light must match, so its
+	 * meshes can't change. Also times both, and measures allocation per group and the scratch each generator keeps.
+	 */
+	private static String compareNative(WorldgenView view, int centerX, int centerZ, int side) {
+		boolean structures = Boolean.parseBoolean(System.getProperty("seedlod.structures", "true"));
+		TileGen.DistantMode mode = TileGen.DistantMode.valueOf(System.getProperty("seedlod.distantMode", "FULL"));
+		var threads = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+		StringBuilder report = new StringBuilder(String.format(java.util.Locale.ROOT, "native parity, %s, structures %s, %d groups per level:",
+			mode, structures, side * side));
+		long[] retained = new long[2];
+		try (TileGen full = new TileGen(view).withStructures(structures).withDistantMode(mode);
+			 TileGen slim = new TileGen(view).withStructures(structures).withDistantMode(mode).withNativeOutput()) {
+			TileGen[] generators = {full, slim};
+			for (int lvl = 0; lvl <= 4; lvl++) {
+				int span = 2 * Tile.SIZE << lvl;
+				int firstX = Math.floorDiv(centerX, span) - side / 2, firstZ = Math.floorDiv(centerZ, span) - side / 2;
+				long[] nanos = new long[2], bytes = new long[2];
+				Tile[][] results = new Tile[2][];
+				// An untimed first pass: structures bake into a cache both generators share, so the first to reach one pays.
+				int groups = side * side;
+				for (int i = -groups; i < groups; i++) {
+					int at = Math.floorMod(i, groups), x = firstX + at % side, z = firstZ + at / side;
+					for (int k = 0; k < 2; k++) {
+						int g = (i & 1) == 0 ? k : 1 - k;
+						long allocated = threads.getCurrentThreadAllocatedBytes(), start = System.nanoTime();
+						results[g] = generators[g].generateGroup(lvl, x, z);
+						if (i >= 0) {
+							nanos[g] += System.nanoTime() - start;
+							bytes[g] += threads.getCurrentThreadAllocatedBytes() - allocated;
+						}
+					}
+					for (int t = 0; t < 4; t++) {
+						Tile a = results[0][t], b = results[1][t];
+						if (a.light == null || b.light != null || !sameShape(a, b)) throw new IllegalStateException("Native output mismatch at level "
+							+ lvl + " tile " + a.tileX + ", " + a.tileZ);
+					}
+					for (TileGen gen : generators) gen.trimBuffers();
+				}
+				report.append(String.format(java.util.Locale.ROOT, " | lvl %d %.3f vs %.3f ms/tile, %.2f vs %.2f MiB allocated/group",
+					lvl, nanos[0] / (4e6 * groups), nanos[1] / (4e6 * groups), bytes[0] / (groups * 1048576.0), bytes[1] / (groups * 1048576.0)));
+			}
+			// Each generator now holds its spare tiles and buffers for all five levels, as a busy worker does.
+			// Release in either order (seedlod.releaseNativeFirst) to see how much is collector noise.
+			int first = Boolean.getBoolean("seedlod.releaseNativeFirst") ? 1 : 0;
+			for (int g = first; g != first + 2; g++) {
+				long before = usedHeap();
+				generators[g & 1].releaseScratch();
+				retained[g & 1] = before - usedHeap();
+			}
+		}
+		return report.append(String.format(java.util.Locale.ROOT, " | retained scratch %.1f vs %.1f MiB",
+			retained[0] / (double) (1 << 20), retained[1] / (double) (1 << 20))).toString();
+	}
+
+	private static boolean sameShape(Tile a, Tile b) {
+		return a.lvl == b.lvl && a.voxelX == b.voxelX && a.voxelZ == b.voxelZ && a.voxelMinY == b.voxelMinY && a.voxelsY == b.voxelsY
+			&& Arrays.equals(a.states, b.states) && Arrays.equals(a.biomes, b.biomes) && Arrays.equals(a.tints, b.tints)
+			&& Arrays.equals(a.colTop, b.colTop) && Arrays.equals(a.rockTop, b.rockTop) && a.maxSolidY == b.maxSolidY;
+	}
+
+	private static long usedHeap() {
+		for (int i = 0; i < 3; i++) System.gc();
+		return java.lang.management.ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
 	}
 
 	/** Interleave identical groups on one worker. Exclude image drawing, comparisons and shared structure cache hits. */

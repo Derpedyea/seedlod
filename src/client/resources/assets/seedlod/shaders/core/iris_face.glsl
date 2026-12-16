@@ -9,8 +9,10 @@ void _vert_init() {
     int index = gl_VertexID >> 2;
     float scale = float(uSkyLight & 31);
     bool smoothLight = (uSkyLight & 32) != 0;
-    uvec2 face = texelFetch(seedFaces, index).xy;
-    int entry = int(face.y >> 12u);
+    // Bits 6+ hold this mesh's offset in its shared buffer, in 32-texel units.
+    int base = (uSkyLight >> 6) << 5;
+    uvec2 face = texelFetch(seedFaces, base + index).xy;
+    int entry = base + int(face.y >> 12u);
     uvec2 style = texelFetch(seedFaces, entry).xy;
     uint side = (face.x >> 24u) & 7u;
     uint tag = style.x >> 24u;

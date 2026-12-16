@@ -30,6 +30,8 @@ public final class SeedLodConfig {
 	public int biomeBlend = TileGen.DEFAULT_BIOME_BLEND;
 	/** Whether to place surface structures (villages, mansions, pyramids, monuments, end cities, etc.) in LODs. */
 	public boolean structures = true;
+	/** Keep seed-generated terrain on disk so rejoining a world doesn't generate it again. */
+	public boolean diskCache = true;
 
 	public static SeedLodConfig load() {
 		SeedLodConfig config = new SeedLodConfig();
@@ -71,6 +73,7 @@ public final class SeedLodConfig {
 		c.finestLevel = this.finestLevel;
 		c.biomeBlend = this.biomeBlend;
 		c.structures = this.structures;
+		c.diskCache = this.diskCache;
 		return c;
 	}
 
@@ -79,12 +82,15 @@ public final class SeedLodConfig {
 	}
 
 	/**
-	 * Half the cores but one, and one per 2 GB of heap: a busy worker holds a few hundred MB of tiles and density
-	 * buffers, and at 4 GB seven of them starved the game (25k GC stalls a run, 2 threads: 190).
+	 * Half the cores but one, and one per 2 GB of heap: a busy worker held a few hundred MB of tiles and density
+	 * buffers, and at 4 GB seven of them starved the game (25k GC stalls a run, 2 threads: 190). Since buffers are
+	 * trimmed, a built-in renderer worker keeps about 35 MB after a sweep of all levels (40 with light, which it
+	 * skips; see the compareNative bench), so it gets one per GB.
 	 */
 	static int autoThreads() {
 		int byCores = Runtime.getRuntime().availableProcessors() / 2 - 1;
-		int byHeap = (int) (Runtime.getRuntime().maxMemory() / (2L << 30));
+		long perWorker = SeedLodClient.usesNativeRenderer() ? 1L << 30 : 2L << 30;
+		int byHeap = (int) (Runtime.getRuntime().maxMemory() / perWorker);
 		return Math.max(1, Math.min(byCores, byHeap));
 	}
 }
