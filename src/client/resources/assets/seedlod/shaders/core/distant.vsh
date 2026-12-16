@@ -11,6 +11,7 @@ layout(location = 1) out vec3 surface;
 layout(location = 2) out vec2 tileUv;
 layout(location = 3) flat out int material;
 layout(location = 4) flat out vec4 bounds;
+layout(location = 5) out vec2 handoffXZ;
 
 const vec2 corners[4] = vec2[4](vec2(0,0), vec2(1,0), vec2(0,1), vec2(1,1));
 
@@ -30,8 +31,9 @@ void main() {
     int entry = int(face.y >> 12u);
     uvec2 style = texelFetch(Faces, entry).xy;
     material = int(style.x >> 24u);
-    float stepSize = TextureMat[0].x;
-    bool smoothLight = (int(TextureMat[3].z) & 2) != 0;
+    int flags = int(TextureMat[3].z);
+    float stepSize = float(1 << ((flags >> 4) & 15));
+    bool smoothLight = (flags & 2) != 0;
     vec3 p = vec3(float(face.x & 63u), float((face.x >> 12u) & 4095u), float((face.x >> 6u) & 63u));
     float shading = float(style.y & 255u) * 0.01;
     uint blockLight = 0u, skyLight = 15u;
@@ -112,9 +114,11 @@ void main() {
     vec3 light = texelFetch(Lightmap, ivec2(blockLight, skyLight), 0).rgb;
     surface = albedo * shading * light;
     relativePosition = p + ModelOffset;
+    // Node origin modulo the handoff mask, in blocks.
+    handoffXZ = p.xz + vec2(TextureMat[0].x, TextureMat[0].w);
     gl_Position = ProjMat * ModelViewMat * vec4(relativePosition, 1.0);
     gl_Position.xy *= TextureMat[1].zw;
     // Reverse Z. Reserve a thin band behind the vanilla world, with no finite far clipping plane.
-    float farDepth = TextureMat[0].w;
+    float farDepth = (flags & 8) != 0 ? -1.0 : 0.0;
     gl_Position.z = farDepth * gl_Position.w + (1.0 - farDepth) * 0.025;
 }
