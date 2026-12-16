@@ -346,6 +346,8 @@ final class DiskCache {
 		long grown;
 		synchronized (region) {
 			scan(region);
+			// An unreadable region is skipped, not wiped: the failure may be an interrupt, not a bad file.
+			if (region.end < 0) throw new IOException("region unreadable");
 			Files.createDirectories(region.file.getParent());
 			try (FileChannel channel = FileChannel.open(region.file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
 				long before = channel.size();
@@ -395,8 +397,9 @@ final class DiskCache {
 		} catch (NoSuchFileException absent) {
 			// Nothing cached yet.
 		} catch (IOException error) {
+			// Rescanned on next use. Only a bad header (above) lets the next write start the file over.
 			Arrays.fill(region.at, 0);
-			region.end = 0;
+			region.end = -1;
 		}
 	}
 
