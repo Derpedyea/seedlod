@@ -4,7 +4,7 @@ allprojects {
         def output = layout.buildDirectory.dir('bench/mesh')
         def compileChecks = tasks.register('compileMeshChecks', JavaCompile) {
             dependsOn 'clientClasses'
-            source = files('bench/FaceRunsTest.java', 'bench/ColumnSlabTest.java')
+            source = files('bench/FaceRunsTest.java', 'bench/ColumnSlabTest.java', 'bench/DiskCacheTest.java')
             classpath = sourceSets.client.output + sourceSets.client.compileClasspath
             destinationDirectory = output
         }

@@ -34,5 +34,7 @@
   "seedlod.config.biomeBlend.value": "%s blocks",
   "seedlod.config.biomeBlend.tooltip": "How far grass, leaf and water colours mix across biome borders, as a dithered band. Wider reads smoother from afar, grainier up close. Applies to terrain generated from now on; /seedlod regen redoes the rest.",
   "seedlod.config.structures": "Structures",
-  "seedlod.config.structures.tooltip": "Generate surface structures (villages, mansions, pyramids, monuments, end cities and mod structures) in distant terrain. Applies to terrain generated from now on; /seedlod regen redoes the rest."
+  "seedlod.config.structures.tooltip": "Generate surface structures (villages, mansions, pyramids, monuments, end cities and mod structures) in distant terrain. Applies to terrain generated from now on; /seedlod regen redoes the rest.",
+  "seedlod.config.diskCache": "Disk cache",
+  "seedlod.config.diskCache.tooltip": "Save terrain generated from the seed under seedlod/cache in the game folder, up to 1 GiB, so rejoining a world loads it instead of generating it again. Nearby chunks you visited are never saved. /seedlod regen clears it for the current world."
 }

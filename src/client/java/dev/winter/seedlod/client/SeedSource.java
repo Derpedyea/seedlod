@@ -39,6 +39,13 @@ final class SeedSource {
 		if (prev != null) prev.thenAccept(RebuiltWorldgen::close);
 	}
 
+	/** The verified server's payload once its worldgen is rebuilt, otherwise null. */
+	static @Nullable SeedPayload remotePayload() {
+		CompletableFuture<RebuiltWorldgen> rebuilt = remote;
+		if (rebuilt == null || !rebuilt.isDone() || rebuilt.isCompletedExceptionally()) return null;
+		return rebuilt.join().payload();
+	}
+
 	static boolean resolve(Minecraft mc, ClientLevel level, Consumer<WorldgenView> start) {
 		int request = ++revision;
 		String dimension = level.dimension().identifier().toString();

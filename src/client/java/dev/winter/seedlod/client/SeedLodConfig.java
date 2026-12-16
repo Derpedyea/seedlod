@@ -30,6 +30,8 @@ public final class SeedLodConfig {
 	public int biomeBlend = TileGen.DEFAULT_BIOME_BLEND;
 	/** Whether to place surface structures (villages, mansions, pyramids, monuments, end cities, etc.) in LODs. */
 	public boolean structures = true;
+	/** Keep seed-generated terrain on disk so rejoining a world doesn't generate it again. */
+	public boolean diskCache = true;
 
 	public static SeedLodConfig load() {
 		SeedLodConfig config = new SeedLodConfig();
@@ -71,6 +73,7 @@ public final class SeedLodConfig {
 		c.finestLevel = this.finestLevel;
 		c.biomeBlend = this.biomeBlend;
 		c.structures = this.structures;
+		c.diskCache = this.diskCache;
 		return c;
 	}
 

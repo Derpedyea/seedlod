@@ -13,7 +13,7 @@ import org.joml.Matrix4f;
 public final class FaceRunsTest {
 	private static final FaceRuns runs = new FaceRuns();
 
-	public static void main(String[] args) throws ReflectiveOperationException {
+	public static void main(String[] args) throws Exception {
 		for (int n = 0; n < 6; n++) {
 			for (int orientation = 0; orientation < 8; orientation++) checkUV(n, orientation);
 			checkGrid(n);
@@ -31,6 +31,7 @@ public final class FaceRunsTest {
 		checkArena();
 		checkBlocks();
 		ColumnSlabTest.run();
+		DiskCacheTest.run();
 		System.out.println("Model merge, ambient occlusion, draw range and arena checks passed");
 	}
 
