@@ -135,6 +135,8 @@ public final class NativeRenderer {
 
 	private static void tick(Minecraft mc) {
 		ClientLevel level = mc.level;
+		// A model or resource reload keeps the generated columns and only re-meshes.
+		if (level == active && terrain != null && !currentModels(mc, terrain)) terrain.reload(TerrainModels.capture(mc));
 		if (level == active && (terrain == null || currentModels(mc, terrain))) {
 			if (terrain != null) updateGraphics(mc);
 			return;

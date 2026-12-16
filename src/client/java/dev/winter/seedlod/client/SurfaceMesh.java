@@ -24,10 +24,10 @@ final class SurfaceMesh {
 	private final BlockState[] states = new BlockState[CELLS];
 	private final Biome[] biomes = new Biome[CELLS];
 	private final ChunkSurface[] real = new ChunkSurface[CELLS];
-	private final int[] offsets = new int[CELLS];
-	private final Tile[] columns = new Tile[CELLS];
 	private final int[] rock = new int[CELLS];
+	private ColumnSlab slab;
 	private final TerrainModels.Cache models;
+	final TerrainModels snapshot;
 	private final GroundCover cover;
 	private final Long2IntOpenHashMap palette = new Long2IntOpenHashMap();
 	private int[] entries = new int[4096];
@@ -49,26 +49,34 @@ final class SurfaceMesh {
 
 	SurfaceMesh(TerrainModels snapshot, WorldgenView view) {
 		this.cover = new GroundCover(view);
+		this.snapshot = snapshot;
 		this.models = snapshot.new Cache();
 		this.palette.defaultReturnValue(-1);
 	}
 
 	record Data(int[] words, int count, int minY, int maxY, int[] ends, FaceBounds bounds) {}
 
-	Data build(Tile[] group, int floor, int sea, NativeTerrain.Detail detail) {
-		this.originX = group[0].voxelX;
-		this.originZ = group[0].voxelZ;
-		this.step = 1 << group[0].lvl;
+	// Reads only the slab, so a fresh group and a cached one produce the same mesh.
+	Data build(ColumnSlab slab, int floor, int sea, NativeTerrain.Detail detail) {
+		this.slab = slab;
+		this.originX = slab.voxelX;
+		this.originZ = slab.voxelZ;
+		this.step = 1 << slab.lvl;
 		reset();
-		if (detail != null && this.step == 1) {
-			try {
-				this.cutoutLeaves = detail.cutoutLeaves();
-				return detailed(group, floor, detail.chunks());
-			} catch (MeshFull tooManyFaces) {
-				reset();
+		try {
+			if (detail != null && this.step == 1) {
+				try {
+					this.cutoutLeaves = detail.cutoutLeaves();
+					return detailed(floor, detail.chunks());
+				} catch (MeshFull tooManyFaces) {
+					reset();
+				}
 			}
+			return surface(floor, sea);
+		} finally {
+			this.slab = null;
+			Arrays.fill(this.real, null);
 		}
-		return surface(group, floor, sea);
 	}
 
 	private void reset() {
@@ -84,7 +92,8 @@ final class SurfaceMesh {
 			|| state.is(Blocks.LEAF_LITTER) || state.is(Blocks.SHORT_GRASS) || state.is(Blocks.TALL_GRASS);
 	}
 
-	private Data surface(Tile[] group, int floor, int sea) {
+	private Data surface(int floor, int sea) {
+		ColumnSlab slab = this.slab;
 		int step = this.step;
 		// TileGen samples water at voxel centers. Its rounded top can be above or below sea level.
 		int seaTop = (Math.floorDiv(sea - 1 - (step >> 1), step) + 1) * step;
@@ -93,44 +102,42 @@ final class SurfaceMesh {
 		Arrays.fill(this.crownTop, 0);
 		Arrays.fill(this.crownBase, 0);
 		for (int t = 0; t < 4; t++) {
-			Tile tile = group[t];
 			int offset = (t & 1) * Tile.SIZE + (t >> 1) * Tile.SIZE * SIDE;
 			for (int col = 0; col < Tile.SIZE * Tile.SIZE; col++) {
 				int x = col % Tile.SIZE, z = col / Tile.SIZE;
 				int dest = offset + x + z * SIDE;
-				int y = tile.columnTop(col);
-				int base = col * tile.voxelsY;
-				while (y >= 0 && emptySurface(tile.states[base + y])) y--;
+				int y = slab.top(dest);
+				while (y >= 0 && emptySurface(slab.state(dest, y))) y--;
 				if (y < 0) {
 					this.heights[dest] = 0;
 					this.ao.set(dest, 0);
 					continue;
 				}
-				BlockState state = tile.states[base + y];
+				BlockState state = slab.state(dest, y);
 				// A snow layer is a veneer, even at 8 or 16 blocks per voxel. Keep the
 				// ground/canopy silhouette and sample the block underneath for its sides.
-				boolean snow = state.is(Blocks.SNOW) && y > 0 && tile.states[base + y - 1] != null;
-				if (snow) state = tile.states[base + --y];
-				int top = (tile.voxelMinY + y + 1) * step;
-				this.biomes[dest] = tile.tints[col].value();
+				boolean snow = state.is(Blocks.SNOW) && y > 0 && slab.state(dest, y - 1) != null;
+				if (snow) state = slab.state(dest, --y);
+				int top = (slab.voxelMinY + y + 1) * step;
+				this.biomes[dest] = slab.tint(dest);
 				// A tree crown must not stretch down a cliff like a solid green pillar. Preserve
 				// the air gap below leaves in the finer levels, with the ground as a second layer.
-				if (tile.lvl <= 2 && !waterColumn(state)) {
+				if (slab.lvl <= 2 && !waterColumn(state)) {
 					int trunk = y - 1;
-					while (trunk >= 0 && trunk >= y - 8 && !emptySurface(tile.states[base + trunk])) trunk--;
+					while (trunk >= 0 && trunk >= y - 8 && !emptySurface(slab.state(dest, trunk))) trunk--;
 					int ground = trunk;
-					while (ground >= 0 && emptySurface(tile.states[base + ground])) ground--;
+					while (ground >= 0 && emptySurface(slab.state(dest, ground))) ground--;
 					if (ground >= 0 && ground < trunk) {
 						crowns = true;
 						this.crownTop[dest] = top - floor;
-						this.crownBase[dest] = (tile.voxelMinY + trunk + 1) * step - floor;
+						this.crownBase[dest] = (slab.voxelMinY + trunk + 1) * step - floor;
 						this.crownSides[dest] = sprite(dest, state, 0);
 						this.crownColor[dest] = snow ? sprite(dest, Blocks.SNOW_BLOCK.defaultBlockState(), 0) : this.crownSides[dest];
 						snow = false;
 						highest = Math.max(highest, top - floor);
 						y = ground;
-						state = tile.states[base + ground];
-						top = (tile.voxelMinY + ground + 1) * step;
+						state = slab.state(dest, ground);
+						top = (slab.voxelMinY + ground + 1) * step;
 					}
 				}
 				boolean water = waterColumn(state);
@@ -142,11 +149,9 @@ final class SurfaceMesh {
 				this.ao.set(dest, water ? 0 : h);
 				highest = Math.max(highest, h);
 				this.states[dest] = state;
-				this.columns[dest] = tile;
-				this.offsets[dest] = base;
 				this.rock[dest] = y;
 				this.tops[dest] = sprite(dest, snow ? Blocks.SNOW_BLOCK.defaultBlockState() : state, 0);
-				if (water) this.tops[dest] |= waterDepth(tile, base, y) << 20;
+				if (water) this.tops[dest] |= waterDepth(slab, dest, y) << 20;
 			}
 		}
 		// Only identical corner patterns merge. Store them in the sprite palette
@@ -196,8 +201,7 @@ final class SurfaceMesh {
 	// Only synthetic, one-block terrain needs ground cover. Captured chunks already
 	// contain the exact plants. Use the baked crossed quads and the existing palette.
 	private boolean plant(int i, int x, int z, int y) {
-		var tile = columns[i];
-		var state = cover.sample(tile.biomes[offsets[i] / tile.voxelsY], originX + x, originZ + z);
+		var state = cover.sample(slab.biome(i), originX + x, originZ + z);
 		if (state == null) return false;
 		for (Face face : models.get(state).quads()[6]) emit(x, z, y, 6, 0, material(i, face));
 		return true;
@@ -213,15 +217,14 @@ final class SurfaceMesh {
 			emit(x, z, top, side, height, color);
 			return;
 		}
-		Tile tile = columns[i];
-		int base = offsets[i], y = rock[i];
-		int solid = tile.columnRockTop(base / tile.voxelsY);
+		int y = rock[i];
+		int solid = slab.rockTop(i);
 		// The skirt closes a tile edge down to world bottom. Only the surface
 		// and its backing material need to survive on that artificial wall.
 		if (height == top) solid = Math.max(solid, y - 1);
 		int bottom = top - height;
 		for (int at = top - step; at > bottom && y > 0 && y > solid; at -= step) {
-			BlockState next = tile.states[base + --y];
+			BlockState next = slab.state(i, --y);
 			if (next == state || next == null || next.is(Blocks.SNOW) || waterColumn(next)) continue;
 			emit(x, z, top, side, top - at, shaded(sprite(i, state, side), ao.wall(neighbor(i, side), side, top, at)));
 			top = at;
@@ -240,10 +243,10 @@ final class SurfaceMesh {
 
 	// Five spare face bits carry the water column depth, quantized in deep water
 	// so large expanses can still merge into a single rectangle.
-	private static int waterDepth(Tile tile, int base, int y) {
+	private static int waterDepth(ColumnSlab slab, int cell, int y) {
 		int bed = y - 1;
-		int step = 1 << tile.lvl;
-		while (bed >= 0 && (y - bed) * step < 16 && waterColumn(tile.states[base + bed])) bed--;
+		int step = 1 << slab.lvl;
+		while (bed >= 0 && (y - bed) * step < 16 && waterColumn(slab.state(cell, bed))) bed--;
 		int depth = (y - bed) * step;
 		return depth < 8 ? depth : depth < 12 ? 8 : depth < 16 ? 12 : 16;
 	}
@@ -395,7 +398,7 @@ final class SurfaceMesh {
 	private BlockState at(int i, int y) {
 		if (i < 0 || y < 0 || y >= this.heights[i]) return null;
 		if (this.real[i] != null) return this.real[i].at(i % SIDE, y, i / SIDE);
-		return this.columns[i].states[this.offsets[i] + y];
+		return this.slab.state(i, y);
 	}
 
 	// A baked face has no rectangle extent. Reuse those 12 bits for four 2-bit ambient
@@ -425,18 +428,15 @@ final class SurfaceMesh {
 	}
 
 	/** Expand actual exposed blocks at one-block resolution, including roofs, fences and air under trees. */
-	private Data detailed(Tile[] group, int floor, ChunkSurface[] detail) {
+	private Data detailed(int floor, ChunkSurface[] detail) {
+		ColumnSlab slab = this.slab;
 		int highest = 0;
 		for (int i = 0; i < CELLS; i++) {
 			int x = i % SIDE, z = i / SIDE;
-			Tile tile = group[x / Tile.SIZE + 2 * (z / Tile.SIZE)];
-			int col = x % Tile.SIZE + z % Tile.SIZE * Tile.SIZE;
-			this.columns[i] = tile;
-			this.offsets[i] = col * tile.voxelsY;
 			var real = this.real[i] = detail[(x >> 4) + 4 * (z >> 4)];
-			this.rock[i] = real == null ? tile.columnRockTop(col) : real.floor;
-			this.biomes[i] = tile.tints[col].value();
-			this.heights[i] = real == null ? tile.columnTop(col) + 1 : real.height(x, z);
+			this.rock[i] = real == null ? slab.rockTop(i) : real.floor;
+			this.biomes[i] = slab.tint(i);
+			this.heights[i] = real == null ? slab.top(i) + 1 : real.height(x, z);
 			highest = Math.max(highest, this.heights[i]);
 		}
 		// The surface and the refracting floor share a rectangle. A different

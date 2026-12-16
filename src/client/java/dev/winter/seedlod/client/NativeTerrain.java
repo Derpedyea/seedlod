@@ -13,13 +13,13 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.LinkedHashMap;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientChunkCache;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
@@ -29,11 +29,17 @@ import org.lwjgl.system.MemoryUtil;
 final class NativeTerrain implements AutoCloseable {
 	static final int ROOT = 4;
 	private static final int UPLOAD_BUDGET = 2 << 20;
+	// Keep an existing child set this far past its split distance. Replans happen every
+	// 24 blocks, so crossing a boundary and back would otherwise drop and rebuild it.
+	private static final int HYSTERESIS = 64;
+	// Dropped meshes stay on the GPU for a while in case the camera turns back.
+	private static final long RETAIN_BYTES = 32L << 20;
+	private static final int RETAIN_NODES = 256;
 	private final WorldgenView view;
 	private final ClientChunkCache chunkSource;
 	private final SeedLodConfig config;
 	final int radius;
-	final TerrainModels models;
+	volatile TerrainModels models;
 	private int near;
 	private boolean cutoutLeaves;
 	boolean ambientOcclusion;
@@ -42,7 +48,12 @@ final class NativeTerrain implements AutoCloseable {
 	private final LinkedHashMap<Long, ChunkSurface> chunks = new LinkedHashMap<>();
 	private final Map<Long, LevelChunk> pendingCaptures = new LinkedHashMap<>();
 	private final List<Node> roots = new ArrayList<>();
-	private final LinkedBlockingQueue<Node> jobs = new LinkedBlockingQueue<>();
+	private final SlabCache slabs = new SlabCache(SlabCache.BUDGET);
+	private final JobQueue jobs = new JobQueue(this::cost);
+	// Render thread only. Resident nodes outside the tree, oldest first, still counted in gpuBytes.
+	private final LinkedHashMap<Key, Node> retained = new LinkedHashMap<>();
+	private long retainedBytes;
+	private volatile Aim aim = new Aim(0, 0, 0, 0);
 	private final ArrayBlockingQueue<Ready> ready = new ArrayBlockingQueue<>(24);
 	private final List<Thread> workers = new ArrayList<>();
 	private volatile boolean closed;
@@ -70,7 +81,8 @@ final class NativeTerrain implements AutoCloseable {
 		Node @Nullable [] children;
 		boolean resident;
 		volatile Detail detail;
-		boolean upgrading;
+		// Render thread only. Set from enqueue until the matching mesh is uploaded.
+		boolean queued;
 		@Nullable GpuBuffer faces;
 		int minY, maxY, count, submitted;
 		int[] ends;
@@ -91,7 +103,8 @@ final class NativeTerrain implements AutoCloseable {
 	}
 
 	record Detail(ChunkSurface[] chunks, boolean cutoutLeaves) {}
-	private record Ready(Node node, SurfaceMesh.Data mesh, Detail detail, long grids) {}
+	private record Ready(Node node, SurfaceMesh.Data mesh, Detail detail, TerrainModels models, long grids) {}
+	private record Aim(double x, double z, double dx, double dz) {}
 
 	// The AO toggle only changes vertex lighting. Cutout leaves need interior
 	// faces, so replace nearby meshes in place without dropping loaded chunks.
@@ -121,6 +134,7 @@ final class NativeTerrain implements AutoCloseable {
 	private void work() {
 		Niceness.lowerCurrentThread(10);
 		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view);
+		ColumnSlab.Builder columns = new ColumnSlab.Builder();
 		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(this.config.biomeBlend)
 				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain)) {
 			while (!this.closed) {
@@ -133,16 +147,24 @@ final class NativeTerrain implements AutoCloseable {
 				Key key = node.key;
 				try {
 					long before = gen.gpuGrids();
-					var tiles = gen.generateGroup(key.level, key.x, key.z);
+					// Detail, leaves and model changes only need a new mesh. Generate on a cache miss.
+					ColumnSlab slab = this.slabs.get(key);
+					if (slab == null) {
+						try {
+							slab = columns.build(gen.generateGroup(key.level, key.x, key.z), this.view.defaultBlock);
+						} finally {
+							gen.trimBuffers();
+						}
+						this.slabs.put(key, slab);
+					}
 					if (!node.obsolete && !this.closed) {
+						if (mesher.snapshot != this.models) mesher = new SurfaceMesh(this.models, this.view);
 						Detail detail = node.detail;
-						var mesh = mesher.build(tiles, this.view.minY, this.view.seaLevel, detail);
-						this.ready.put(new Ready(node, mesh, detail, gen.gpuGrids() - before));
+						var mesh = mesher.build(slab, this.view.minY, this.view.seaLevel, detail);
+						this.ready.put(new Ready(node, mesh, detail, mesher.snapshot, gen.gpuGrids() - before));
 					}
 				} catch (RuntimeException error) {
 					SeedLod.LOG.error("Seed LOD couldn't build {}", key, error);
-				} finally {
-					gen.trimBuffers();
 				}
 			}
 		} catch (InterruptedException stopped) {
@@ -186,18 +208,114 @@ final class NativeTerrain implements AutoCloseable {
 
 	private void replaceDetail(Node node, ChunkSurface[] detail) {
 		node.detail = new Detail(detail, cutoutLeaves);
-		if (node.resident && !node.upgrading) {
-			node.upgrading = true;
-			this.jobs.add(node);
+		if (node.resident) enqueue(node);
+	}
+
+	private void enqueue(Node node) {
+		if (node.queued) return;
+		node.queued = true;
+		this.jobs.add(node);
+	}
+
+	// Generated columns don't depend on block models. Re-mesh every node from its cached
+	// slab and hide meshes that point into the old atlas until their replacements arrive.
+	void reload(TerrainModels models) {
+		this.models = models;
+		this.sceneVersion++;
+		this.retained.values().forEach(this::release);
+		this.retained.clear();
+		this.retainedBytes = 0;
+		for (Node node : this.nodes.values()) {
+			if (node.faces != null) {
+				this.gpuBytes -= node.faces.size();
+				node.faces.close();
+				node.faces = null;
+			}
+			node.resident = false;
+			enqueue(node);
+		}
+		this.jobs.reprioritize();
+	}
+
+	// Lower runs first. Coarse levels lead so the horizon fills quickly, work ahead of the camera
+	// leads work behind it, and a cached re-mesh goes before generation at a similar distance.
+	private double cost(Node node) {
+		Aim aim = this.aim;
+		Key key = node.key;
+		double half = key.size() * 0.5;
+		double cx = key.blockX() + half - aim.x, cz = key.blockZ() + half - aim.z;
+		double length = Math.sqrt(cx * cx + cz * cz);
+		double facing = length < half || aim.dx == 0 && aim.dz == 0 ? 1 : (cx * aim.dx + cz * aim.dz) / length;
+		double cost = key.distance(aim.x, aim.z) * (1.5 - 0.5 * facing) + (ROOT - key.level) * 160;
+		return this.slabs.contains(key) ? cost * 0.5 : cost;
+	}
+
+	// Re-rank queued work after a real move or turn, not on every frame.
+	private void aim(Vec3 camera, float forwardX, float forwardZ) {
+		double length = Math.sqrt(forwardX * forwardX + forwardZ * forwardZ);
+		boolean level = length >= 0.2;
+		double dx = level ? forwardX / length : 0, dz = level ? forwardZ / length : 0;
+		Aim last = this.aim;
+		boolean wasLevel = last.dx != 0 || last.dz != 0;
+		boolean turned = level != wasLevel || level && dx * last.dx + dz * last.dz < 0.94;
+		if (!turned && Math.abs(camera.x - last.x) < 16 && Math.abs(camera.z - last.z) < 16) return;
+		this.aim = new Aim(camera.x, camera.z, dx, dz);
+		this.jobs.reprioritize();
+	}
+
+	private void release(Node node) {
+		if (node.faces != null) this.gpuBytes -= node.faces.size();
+		node.retire();
+	}
+
+	// A finished mesh outside the tree stays on the GPU. Turning back revives it without work.
+	private void drop(Node node) {
+		node.children = null;
+		if (!node.resident || node.queued) {
+			release(node);
+			return;
+		}
+		this.retained.put(node.key, node);
+		if (node.faces != null) this.retainedBytes += node.faces.size();
+	}
+
+	private void trimRetained() {
+		var eldest = this.retained.values().iterator();
+		while ((this.retained.size() > RETAIN_NODES || this.retainedBytes > RETAIN_BYTES) && eldest.hasNext()) {
+			Node node = eldest.next();
+			eldest.remove();
+			if (node.faces != null) this.retainedBytes -= node.faces.size();
+			release(node);
 		}
 	}
 
-	private Node plan(Key key, List<Node> fresh) {
+	// Chunks may have loaded or unloaded while the node was outside the tree.
+	private void revive(Node node) {
+		if (node.faces != null) this.retainedBytes -= node.faces.size();
+		if (node.detail == null) return;
+		ChunkSurface[] detail = node.detail.chunks.clone();
+		boolean changed = node.detail.cutoutLeaves != cutoutLeaves;
+		for (int i = 0; i < 16; i++) {
+			var surface = this.chunks.get(ChunkPos.pack(node.key.x * 4 + (i & 3), node.key.z * 4 + (i >> 2)));
+			if (surface != null && surface != detail[i]) {
+				detail[i] = surface;
+				changed = true;
+			}
+		}
+		if (changed) replaceDetail(node, detail);
+	}
+
+	private Node plan(Key key) {
 		Node node = this.nodes.get(key);
+		boolean fresh = false;
 		if (node == null) {
-			node = new Node(key);
+			node = this.retained.remove(key);
+			if (node != null) revive(node);
+			else {
+				node = new Node(key);
+				fresh = true;
+			}
 			this.nodes.put(key, node);
-			fresh.add(node);
 		}
 		node.revision = this.revision;
 		double distance = key.distance(this.anchorX, this.anchorZ);
@@ -216,19 +334,19 @@ final class NativeTerrain implements AutoCloseable {
 				}
 			}
 			node.detail = new Detail(detail, cutoutLeaves);
-			if (node.resident) {
-				node.upgrading = true;
-				fresh.add(node);
-			}
+			if (node.resident) enqueue(node);
 		}
+		// Queue after the detail is attached so a worker doesn't build a surface mesh first.
+		if (fresh) enqueue(node);
 		double split = Math.max(key.size() * 4.75, this.near + 168) * this.config.detail;
 		// Prefetch slightly beyond the selection boundary, including diagonal camera
 		// movement between replans. Never enqueue children the pack cannot display.
 		split = Math.min(split, splitDistance(key, this.plannedPixels) + 48);
-		if (key.level > this.config.finestLevel && distance < Math.min(this.radius, split)) {
+		double limit = Math.min(this.radius, split) + (node.children != null ? HYSTERESIS : 0);
+		if (key.level > this.config.finestLevel && distance < limit) {
 			if (node.children == null) node.children = new Node[4];
 			for (int i = 0; i < 4; i++) {
-				node.children[i] = plan(new Key(key.level - 1, key.x * 2 + (i & 1), key.z * 2 + (i >> 1)), fresh);
+				node.children[i] = plan(new Key(key.level - 1, key.x * 2 + (i & 1), key.z * 2 + (i >> 1)));
 			}
 		} else node.children = null;
 		return node;
@@ -240,25 +358,23 @@ final class NativeTerrain implements AutoCloseable {
 		this.anchorX = (int) Math.floor(camera.x);
 		this.anchorZ = (int) Math.floor(camera.z);
 		this.roots.clear();
-		List<Node> fresh = new ArrayList<>();
 		int size = SurfaceMesh.SIDE << ROOT;
-		int reach = this.radius + 48;
-		for (int z = Math.floorDiv(this.anchorZ - reach, size); z <= Math.floorDiv(this.anchorZ + reach, size); z++) {
-			for (int x = Math.floorDiv(this.anchorX - reach, size); x <= Math.floorDiv(this.anchorX + reach, size); x++) {
+		int reach = this.radius + 48, outer = reach + HYSTERESIS;
+		for (int z = Math.floorDiv(this.anchorZ - outer, size); z <= Math.floorDiv(this.anchorZ + outer, size); z++) {
+			for (int x = Math.floorDiv(this.anchorX - outer, size); x <= Math.floorDiv(this.anchorX + outer, size); x++) {
 				Key key = new Key(ROOT, x, z);
-				if (key.distance(camera.x, camera.z) <= reach) this.roots.add(plan(key, fresh));
+				double distance = key.distance(camera.x, camera.z);
+				if (distance <= reach || distance <= outer && this.nodes.containsKey(key)) this.roots.add(plan(key));
 			}
 		}
 		this.nodes.values().removeIf(node -> {
 			if (node.revision == this.revision) return false;
-			if (node.faces != null) this.gpuBytes -= node.faces.size();
-			node.retire();
+			drop(node);
 			return true;
 		});
-		this.jobs.drainTo(fresh);
-		fresh.removeIf(n -> n.obsolete);
-		fresh.sort(Comparator.comparingDouble(n -> n.key.distance(camera.x, camera.z) + (ROOT - n.key.level) * 160));
-		this.jobs.addAll(fresh);
+		trimRetained();
+		this.jobs.removeIf(n -> n.obsolete);
+		this.jobs.reprioritize();
 	}
 
 	/** Upload bounded work per frame. A parent stays visible until all four children can replace it. */
@@ -275,6 +391,8 @@ final class NativeTerrain implements AutoCloseable {
 			this.plannedPixels = pixelsPerBlock * 1.08;
 			replan(camera);
 		}
+		var forward = Minecraft.getInstance().gameRenderer.mainCamera().forwardVector();
+		aim(camera, forward.x(), forward.z());
 		// Keep the same geometry for the second half of a refresh. A teleport or
 		// distance change still replans immediately and invalidates the partial image.
 		int budget = deferUploads ? 0 : UPLOAD_BUDGET;
@@ -283,13 +401,18 @@ final class NativeTerrain implements AutoCloseable {
 			if (item == null) break;
 			Node node = item.node;
 			if (node.obsolete) continue;
+			// Built against the previous atlas. The node stays queued for the current models.
+			if (item.models != this.models) {
+				this.jobs.add(node);
+				continue;
+			}
 			if (node.faces != null) {
 				this.gpuBytes -= node.faces.size();
 				node.faces.close();
 				node.faces = null;
 			}
-			node.upgrading = node.detail != item.detail;
-			if (node.upgrading) this.jobs.add(node);
+			node.queued = node.detail != item.detail;
+			if (node.queued) this.jobs.add(node);
 			int[] words = item.mesh.words();
 			node.count = item.mesh.count();
 			node.ends = item.mesh.ends();
@@ -347,23 +470,27 @@ final class NativeTerrain implements AutoCloseable {
 
 	boolean idle() {
 		if (this.nodes.isEmpty()) return false;
-		for (Node node : this.nodes.values()) if (!node.resident || node.upgrading) return false;
+		for (Node node : this.nodes.values()) if (!node.resident || node.queued) return false;
 		return true;
 	}
 
 	String status() {
-		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU, %d meshes uploaded, %d GPU grids",
-			this.radius / 16, this.nodes.size(), this.jobs.size(), this.gpuBytes / 1048576.0, this.uploaded, this.gpuGrids);
+		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU, %d meshes uploaded, %d GPU grids, %d retained, %s",
+			this.radius / 16, this.nodes.size(), this.jobs.size(), this.gpuBytes / 1048576.0, this.uploaded, this.gpuGrids,
+			this.retained.size(), this.slabs.status());
 	}
 
 	@Override public void close() {
 		this.closed = true;
 		this.workers.forEach(Thread::interrupt);
 		this.nodes.values().forEach(Node::retire);
+		this.retained.values().forEach(Node::retire);
+		this.retained.clear();
 		this.chunks.clear();
 		this.pendingCaptures.clear();
 		this.jobs.clear();
 		this.ready.clear();
+		this.slabs.clear();
 		MemoryUtil.memFree(this.staging);
 		SeedLod.LOG.info("Seed LOD stopped, {}", status());
 	}

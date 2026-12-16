@@ -17,7 +17,8 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
 - Near the edge of the vanilla view, workers collect Minecraft's baked model faces for exposed blocks. Stairs,
   roofs, fences and trees keep their geometry. The shader uses atlas textures, biome colors, corner
   shading and block emission. Adjacent full faces can share a rectangle when their baked textures,
-  tint and shading match. Reloading resource packs rebuilds the meshes.
+  tint and shading match. Reloading resource packs (F3+T) rebuilds the meshes from cached columns
+  without generating the terrain again.
 - Smooth Lighting controls corner shadows on detailed models and distant terrain, including cliff
   faces and treetops. Cutout Leaves keeps holes and interior leaf faces in the nearby model meshes.
   Changing it replaces just those meshes in the background. Coarser crowns stay solid for coverage.
@@ -36,8 +37,14 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
   reproject the image between refreshes. Larger movements trigger a redraw. New chunks appear
   immediately over the horizon without a fog fade. The saved fade setting stays unchanged.
   This costs two extra color and depth targets. Rapid motion can briefly expose inaccurate edges.
-- Use `/seedlod status` for queued work, GPU mesh memory, draw calls and GPU sampling counts.
-  Use `/seedlod regen` to rebuild terrain in range.
+- Workers keep a compact copy of each generated area's surface columns, up to 96 MiB by default
+  (`-Dseedlod.slabCacheMiB`, at most 1/16 of the heap). Chunk snapshots, Cutout Leaves and resource
+  reloads then rebuild only the meshes. Areas evicted from the cache are generated again.
+- Finer levels stay loaded slightly past their switch distance, and recently dropped meshes stay on the
+  GPU (up to 32 MiB) so moving back and forth doesn't regenerate them. Workers build the closest areas
+  first and favor terrain in front of the camera.
+- Use `/seedlod status` for queued work, GPU mesh memory, the column cache, draw calls and GPU sampling
+  counts. Use `/seedlod regen` to rebuild terrain in range from the seed.
 
 ### CPU SIMD on ARM64 and x86-64
 

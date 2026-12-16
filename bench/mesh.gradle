@@ -4,7 +4,7 @@ allprojects {
         def output = layout.buildDirectory.dir('bench/mesh')
         def compileChecks = tasks.register('compileMeshChecks', JavaCompile) {
             dependsOn 'clientClasses'
-            source = files('bench/FaceRunsTest.java')
+            source = files('bench/FaceRunsTest.java', 'bench/ColumnSlabTest.java')
             classpath = sourceSets.client.output + sourceSets.client.compileClasspath
             destinationDirectory = output
         }
@@ -12,6 +12,8 @@ allprojects {
             dependsOn compileChecks
             classpath = files(output) + sourceSets.client.output + sourceSets.client.compileClasspath
             mainClass = 'dev.winter.seedlod.client.FaceRunsTest'
+            // Bootstrap writes a log folder. Keep it out of the source tree.
+            workingDir = output.get().asFile
         }
     }
 }
