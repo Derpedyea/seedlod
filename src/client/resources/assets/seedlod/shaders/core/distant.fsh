@@ -9,8 +9,10 @@ layout(location = 1) in vec3 surface;
 layout(location = 2) in vec2 tileUv;
 layout(location = 3) flat in int material;
 layout(location = 4) flat in vec4 bounds;
+layout(location = 5) in vec2 handoffXZ;
 layout(location = 0) out vec4 fragColor;
 uniform sampler2D Atlas;
+uniform sampler2D Handoff;
 
 #ifdef PACK_SKY
 uniform sampler2D Sky;
@@ -34,9 +36,14 @@ void main() {
     float distanceXZ = length(relativePosition.xz);
     float nearEdge = TextureMat[0].y;
     float radius = TextureMat[0].z;
-    // Only nearby sections can be assumed present. The horizon limit stays horizontal.
+    // Yield to nearby vanilla columns once their sections are built. Until then the
+    // distant mesh fills the gap instead of exposing the sky. The horizon limit stays horizontal.
     float dist = length(relativePosition);
-    if (dist < nearEdge || distanceXZ > radius) discard;
+    // 1 means every visible section is built, 0.5 only the water surface. Under a built
+    // surface the distant water becomes an opaque stand-in for the missing seabed.
+    float built = dist < nearEdge ? texelFetch(Handoff, ivec2(floor(handoffXZ / 16.0)) & 127, 0).r : 0.0;
+    if (built > 0.75 || distanceXZ > radius) discard;
+    bool bedOnly = built > 0.25 && material >= 16;
     if (material < 16 && material != 2 && texel.a < 0.5) discard;
     vec3 color = texel.rgb * surface;
     float coverage = 1.0;
@@ -50,8 +57,9 @@ void main() {
         float offshore = smoothstep(nearEdge, nearEdge + 180.0, distanceXZ);
         color *= mix(vec3(0.75, 0.79, 0.93), vec3(1.0), offshore);
         color = mix(color, ColorModulator.rgb, offshore * 0.24 * pow(1.0 - abs(relativePosition.y) / dist, 4.0));
+        if (bedOnly) color = water * vec3(0.28, 0.3, 0.34);
 #ifndef PACK_SKY
-        if (material > 16 && (int(TextureMat[3].z) & 1) != 0) {
+        else if (material > 16 && (int(TextureMat[3].z) & 1) != 0) {
             float fade = smoothstep(nearEdge, nearEdge + min(32.0, nearEdge * 0.45), dist);
             float opacity = mix(texel.a, 1.0, fade);
             color = mix(water * texel.a, color, fade) / max(opacity, 0.001);

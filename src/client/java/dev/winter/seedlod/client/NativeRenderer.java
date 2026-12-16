@@ -55,6 +55,7 @@ public final class NativeRenderer {
 			.withUniform("DynamicTransforms", UniformType.UNIFORM_BUFFER)
 			.withUniform("Lightmap", UniformType.COMBINED_IMAGE_SAMPLER)
 			.withUniform("Atlas", UniformType.COMBINED_IMAGE_SAMPLER)
+			.withUniform("Handoff", UniformType.COMBINED_IMAGE_SAMPLER)
 			.withUniform("Faces", UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT);
 		var builder = RenderPipeline.builder()
 			.withLocation(Identifier.fromNamespaceAndPath("seedlod", pack ? "pipeline/distant_pack" : "pipeline/distant"))
@@ -91,6 +92,7 @@ public final class NativeRenderer {
 	static {
 		for (int i = 0; i < levels.length; i++) levels[i] = new Matrix4f();
 	}
+	static final HandoffMask mask = new HandoffMask();
 
 	static void initialize() {
 		SeedSource.initialize(NativeRenderer::stop);
@@ -103,6 +105,7 @@ public final class NativeRenderer {
 		});
 		ClientChunkEvents.CHUNK_UNLOAD.register((level, chunk) -> {
 			if (level == active && terrain != null) terrain.capture(chunk);
+			mask.unload(chunk.getPos());
 		});
 		ClientTickEvents.END_CLIENT_TICK.register(NativeRenderer::tick);
 		Autopilot autopilot = Autopilot.fromProperty();
@@ -127,7 +130,7 @@ public final class NativeRenderer {
 	}
 
 	static String status() {
-		return terrain == null ? "not running" : terrain.status() + ", " + draws + " draws, " + quads + " quads, " + horizon.renders + " refreshes, " + horizon.hits + " reuses";
+		return terrain == null ? "not running" : terrain.status() + ", " + draws + " draws, " + quads + " quads, " + horizon.renders + " refreshes, " + horizon.hits + " reuses, " + mask.readyColumns + " built columns";
 	}
 
 	static void stop() {
@@ -135,6 +138,7 @@ public final class NativeRenderer {
 		releaseBackground();
 		horizon.close();
 		horizon.renders = horizon.hits = 0;
+		mask.close();
 		visible.clear();
 		submittedNodes.clear();
 		active = null;
@@ -165,6 +169,7 @@ public final class NativeRenderer {
 	private static void updateGraphics(Minecraft mc) {
 		terrain.flushCaptures(mc.level);
 		terrain.graphics(mc.options.ambientOcclusion().get(), mc.options.cutoutLeaves().get());
+		mask.update(mc, mc.gameRenderer.mainCamera().position(), handoffDistance(mc));
 	}
 
 	private static boolean currentModels(Minecraft mc, NativeTerrain world) {
@@ -196,12 +201,13 @@ public final class NativeRenderer {
 			horizon.close();
 			return;
 		}
+		mask.upload();
 		var view = RenderSystem.getModelViewMatrixCopy();
 		int near = handoffDistance(mc);
 		terrain.update(camera.pos, near, visible, horizon.pending());
 		if (visible.isEmpty()) return;
 		Part part = horizon.prepare(camera, view, mc.gameRenderer.mainRenderTarget(),
-			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion);
+			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion + mask.version);
 		if (part != Part.REUSE) {
 			var target = horizon.target(part);
 			boolean resume = part == Part.SECOND;
@@ -237,6 +243,7 @@ public final class NativeRenderer {
 				color.getFormat(), target.width, target.height, 1, 1);
 			backgroundView = device.createTextureView(background);
 		}
+		mask.upload();
 		// Every fragment fades to the same sky, even where two mountains overlap.
 		var encoder = device.createCommandEncoder();
 		encoder.copyTextureToTexture(color, background, 0, 0, 0, 0, 0, target.width, target.height);
@@ -254,7 +261,7 @@ public final class NativeRenderer {
 		boolean cached = part != null;
 		NativeTerrain world = terrain;
 		Minecraft mc = Minecraft.getInstance();
-		if (world == null || mc.level != active || !currentModels(mc, world)) return;
+		if (world == null || mc.level != active || !currentModels(mc, world) || mask.view() == null) return;
 		var camera = state.cameraRenderState;
 		var pos = part == Part.SECOND ? horizon.position() : camera.pos;
 		if (!camera.initialized || camera.isPanoramicMode) return;
@@ -278,13 +285,16 @@ public final class NativeRenderer {
 		// Per-draw parameters share the dynamic uniform ring with vanilla, including the section origin.
 		if (transforms.length < visible.size()) transforms = new DynamicGpuData.Transform[visible.size() * 2];
 		for (int level = 0; level < levels.length; level++) {
-			levels[level].identity().m00(1 << level).m01(near).m02(world.radius).m03(zeroToOne ? 0 : -1)
+			levels[level].identity().m01(near).m02(world.radius)
 				.m10(fog.environmentalStart).m11(fog.environmentalEnd).m12(sx).m13(sy).m33(eastLight);
 		}
 		submittedNodes.clear();
 		// One flags word shared by both stages. Reuse vanilla's sampler for mip filtering and anisotropy.
 		int flags = (cached ? 1 : 0) | (world.ambientOcclusion ? 2 : 0);
 		if (mc.options.textureFiltering().get() == net.minecraft.client.TextureFilteringMethod.RGSS) flags |= 4;
+		if (!zeroToOne) flags |= 8;
+		// The handoff mask wraps every 128 chunks. Small integers stay exact in a float.
+		int wrap = HandoffMask.SIZE * 16 - 1;
 		int maxFaces = 0;
 		for (int i = 0; i < visible.size(); i++) {
 			var node = visible.get(i);
@@ -295,15 +305,16 @@ public final class NativeRenderer {
 			if (!frustum.testAab(x, y, z, x + size, (float) (node.maxY - pos.y), z + size)) continue;
 			float half = size * 0.5f;
 			float dx = Math.abs(x + half), dz = Math.abs(z + half);
-			if (node.insideHandoff(dx + half, dz + half, pos.y, near)) continue;
+			// Unbuilt vanilla columns keep their distant terrain until the real mesh arrives.
+			if (node.insideHandoff(dx + half, dz + half, pos.y, near) && mask.covers(key)) continue;
 			if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
 			int used = node.bounds.select(ranges, frustum, x, y, z, false);
 			node.submitted = FaceBounds.skips(ranges, used, skip);
 			if (node.submitted == 0) continue;
-			// Bits 3+ of the flags locate this mesh in its arena buffer, exact as a float.
-			Matrix4f selected = new Matrix4f(levels[key.level()])
+			// Flag bits 0-3, level bits 4-6, then this mesh's arena offset. Under 2^24, so exact as a float.
+			Matrix4f selected = new Matrix4f(levels[key.level()]).m00(key.blockX() & wrap).m03(key.blockZ() & wrap)
 				.m20(skip[0]).m21(skip[1]).m22(skip[2]).m23(skip[3]).m30(skip[4]).m31(skip[5])
-				.m32(flags | node.faces.unit() << 3);
+				.m32(flags | key.level() << 4 | node.faces.unit() << 7);
 			transforms[draws] = new DynamicGpuData.Transform(view, light, new Vector3f(x, y, z), selected);
 			submittedNodes.add(node);
 			draws++;
@@ -322,6 +333,7 @@ public final class NativeRenderer {
 		pass.setUniform("Atlas", atlas.getTextureView(), sampler != null ? sampler
 			: RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR, true));
 		pass.setUniform("Projection", RenderSystem.getProjectionMatrixBuffer());
+		pass.setUniform("Handoff", mask.view(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
 		int balance = 0;
 		MeshArena.Heap bound = null;
 		for (int i = 0; i < draws; i++) {

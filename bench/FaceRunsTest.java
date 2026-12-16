@@ -28,11 +28,12 @@ public final class FaceRunsTest {
 		checkHandoff();
 		checkOcclusion();
 		checkSkips();
+		TerrainTintsTest.check();
 		checkArena();
 		checkBlocks();
 		ColumnSlabTest.run();
 		DiskCacheTest.run();
-		System.out.println("Model merge, ambient occlusion, draw range and arena checks passed");
+		System.out.println("Model merge, ambient occlusion, biome tint, draw range and arena checks passed");
 	}
 
 	private static void checkUV(int n, int orientation) {

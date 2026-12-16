@@ -2,7 +2,7 @@
 
 Use Java 25, Python 3.9+, the build dependencies in the project README and a windowed desktop. Make a vanilla 26.3 default Overworld with seed 42. Close it before running. Point WORLD at that save and SODIUM at the compatible client JAR. Use the same save and JARs each time. The launcher copies the save, enables commands in the copy, and refuses to reuse an output folder.
 
-With Java 25, run `./gradlew -I bench/mesh.gradle checkMesh` to check model rectangles, UV rotations,
+With Java 25, run `./gradlew -I bench/mesh.gradle checkMesh` to check biome tints, model rectangles, UV rotations,
 water floors, draw ranges, cached column slabs and the disk cache format (round trips, damaged files,
 key mismatches and the size budget) without launching a client. It also prints stored bytes per slab. Run `python3 -B -m unittest discover -s bench`
 to check the report and water validators.

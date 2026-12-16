@@ -401,17 +401,14 @@ public final class TileGen implements AutoCloseable {
 		if (this.biomeBlend == 0) {
 			System.arraycopy(tileBiomes, 0, tileTints, 0, size * size);
 		} else {
-			int spread = this.biomeBlend + step;
 			int seaM1 = this.view.seaLevel - 1;
 			for (int z = 0; z < size; z++) {
 				int blockZ = originZ + z * step + half;
-				long bzHash = blockZ * 0xC2B2AE3D27D4EB4FL;
 				int zCur = z * size;
 				for (int x = 0; x < size; x++) {
 					int blockX = originX + x * step + half;
-					long h = mix(blockX * 0x9E3779B97F4A7C15L + bzHash);
-					int dx = (int) (((h & 0xFFFF) - (h >>> 16 & 0xFFFF)) * spread >> 16);
-					int dz = (int) (((h >>> 32 & 0xFFFF) - (h >>> 48)) * spread >> 16);
+					var offset = tintOffset(blockX, blockZ, this.biomeBlend, step);
+					int dx = offset.x, dz = offset.z;
 					int tx = (blockX + dx - originX) >> lvl;
 					int tz = (blockZ + dz - originZ) >> lvl;
 					int col = x + zCur;
@@ -488,6 +485,17 @@ public final class TileGen implements AutoCloseable {
 		// Before trees, so they grow on the edited ground.
 		this.modified.modify(tile);
 		return tile;
+	}
+
+	public record TintOffset(int x, int z) {}
+
+	/** Use the same dither sample for generated columns and captured chunk biomes. */
+	public static TintOffset tintOffset(int x, int z, int blend, int step) {
+		if (blend == 0) return new TintOffset(0, 0);
+		int spread = blend + step;
+		long h = mix(x * 0x9E3779B97F4A7C15L + z * 0xC2B2AE3D27D4EB4FL);
+		return new TintOffset((int) (((h & 0xFFFF) - (h >>> 16 & 0xFFFF)) * spread >> 16),
+			(int) (((h >>> 32 & 0xFFFF) - (h >>> 48)) * spread >> 16));
 	}
 
 	/** SplitMix64's finaliser. */

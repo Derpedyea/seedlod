@@ -142,7 +142,7 @@ final class NativeTerrain implements AutoCloseable {
 
 	private void work() {
 		Niceness.lowerCurrentThread(10);
-		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.blocks);
+		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.config.biomeBlend, this.blocks);
 		ColumnSlab.Builder columns = new ColumnSlab.Builder();
 		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(this.config.biomeBlend)
 				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain).withNativeOutput()) {
@@ -177,7 +177,7 @@ final class NativeTerrain implements AutoCloseable {
 						this.slabs.put(key, slab);
 					}
 					if (!node.obsolete && !this.closed) {
-						if (mesher.snapshot != this.models) mesher = new SurfaceMesh(this.models, this.view, this.blocks);
+						if (mesher.snapshot != this.models) mesher = new SurfaceMesh(this.models, this.view, this.config.biomeBlend, this.blocks);
 						Detail detail = node.detail;
 						long start = System.nanoTime();
 						var mesh = mesher.build(slab, this.view.minY, this.view.seaLevel, detail);

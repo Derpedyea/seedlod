@@ -178,10 +178,13 @@ final class IrisLodProgram implements AutoCloseable {
 		var patched = TransformPatcher.patchProgram(name, stages, samplers, uniforms, outputs);
 		shader = Iris.getRenderBackend().createGraphicsShader(name, patched, samplers, uniforms);
 		uniforms.resolveLayout(shader.getSource().layout());
+		// Textured terrain may draw a coplanar tinted cutout after its base layer.
+		boolean layered = !water && !shadow && stages.get(PatchShaderType.FRAGMENT).contains("dh_sampleTexture");
 		var fixed = RenderPipeline.builder().withLocation("seedlod/" + name)
 			.withVertexShader("core/screenquad").withFragmentShader("core/blit_screen")
 			.withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(true)
-			.withColorTargetState(ColorTargetState.DEFAULT).withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN, true)).build();
+			.withColorTargetState(ColorTargetState.DEFAULT)
+			.withDepthStencilState(layered ? DepthStencilState.DEFAULT : new DepthStencilState(CompareOp.GREATER_THAN, true)).build();
 		var framebuffer = new FramebufferDescription(target.getColorViews(), target.getDepthView().texture().getFormat());
 		BlendMode blend = water ? new BlendMode(770, 771, 1, 771) : null;
 		pipeline = shader.createPipeline(new PipelineState(framebuffer, outputs.blends(source.getDirectives(), blend),
