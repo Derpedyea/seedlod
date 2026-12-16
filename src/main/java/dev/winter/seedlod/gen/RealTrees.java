@@ -378,7 +378,7 @@ public final class RealTrees {
 			if (directOwner != null) {
 				directOwner.placedAny = true;
 				a.states[idx] = leaf;
-				a.light[idx] = 15;
+				if (a.light != null) a.light[idx] = 15;
 				if (cur != null) a.invalidateRock(column, vy);
 				if (vy > a.colTop[column]) a.colTop[column] = vy;
 				if (vy > a.maxSolidY) a.maxSolidY = vy;
@@ -425,7 +425,7 @@ public final class RealTrees {
 			if (setter instanceof FastTreeCallbacks.DirectFoliageSetter dfs) {
 				dfs.owner().placedAny = true;
 				a.states[idx] = leaf;
-				a.light[idx] = 15;
+				if (a.light != null) a.light[idx] = 15;
 				a.recordWrite(column, vy, true);
 				if (vy > this.colMaxVy[column]) this.colMaxVy[column] = vy;
 				this.colDirty[column] = true;
@@ -523,7 +523,7 @@ public final class RealTrees {
 				if (current != null && (!this.isLeaves(current) || !this.isLogs(state))) return true;
 			}
 			a.states[index] = air ? null : state;
-			a.light[index] = 15;
+			if (a.light != null) a.light[index] = 15;
 			a.recordWrite(column, vy, !air);
 			if (!air && vy > this.colMaxVy[column]) this.colMaxVy[column] = vy;
 			this.colDirty[column] = true;

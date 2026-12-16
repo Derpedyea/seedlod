@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.SnowyBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.material.Fluids;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Vanilla's {@code freeze_top_layer}, the last decoration step: in cold biomes the topmost water turns to ice, and
@@ -84,7 +85,7 @@ final class Frost {
 		int startMaxY = Math.min(tile.voxelsY - 1, tile.maxSolidY);
 		if (startMaxY < 0) return;
 		BlockState[] states = tile.states;
-		byte[] light = tile.light;
+		byte @Nullable [] light = tile.light;
 		Holder<Biome>[] biomes = tile.biomes;
 		int size = tile.size, voxelsY = tile.voxelsY, seaLevel = this.view.seaLevel;
 		int voxelX = tile.voxelX, voxelZ = tile.voxelZ, voxelMinY = tile.voxelMinY;
@@ -126,7 +127,7 @@ final class Frost {
 				// Biome.shouldFreeze without the neighbour check, as the feature asks it.
 				if (top.getBlock() instanceof LiquidBlock && top.getFluidState().is(Fluids.WATER) && !biome.warmEnoughToRain(this.pos, seaLevel)) {
 					states[base + y] = top = ICE;
-					light[base + y] = 15;
+					if (light != null) light[base + y] = 15;
 					tile.invalidateRock(column, y);
 				}
 				// Biome.shouldSnow: open air above and snow falling there.
@@ -134,7 +135,7 @@ final class Frost {
 				this.pos.setY(height);
 				if (biome.getPrecipitationAt(this.pos, seaLevel) != Biome.Precipitation.SNOW || !this.holdsSnow(top)) continue;
 				states[base + y + 1] = SNOW;
-				light[base + y + 1] = 15;
+				if (light != null) light[base + y + 1] = 15;
 				tile.recordWrite(column, y + 1, true);
 				if (top.hasProperty(SnowyBlock.SNOWY)) {
 					states[base + y] = top.setValue(SnowyBlock.SNOWY, true);

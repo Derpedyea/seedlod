@@ -79,7 +79,7 @@ final class TreePlanter {
 	private void put(Tile tile, int index, BlockState state) {
 		if (tile.states[index] != null) return;
 		tile.states[index] = state;
-		tile.light[index] = 15;
+		if (tile.light != null) tile.light[index] = 15;
 	}
 
 	/** Top solid voxel of each column that trees could stand on, or -1. */

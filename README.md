@@ -120,7 +120,8 @@ only starts if a test tile matches the server's exactly. Players without the mod
 Also in game: Mod Menu → Seed LOD (needs Cloth Config). The built-in renderer and Voxy apply changes right away. DH picks them up on world load.
 
 - `nativeDistance` sets the built-in render radius in chunks, from 32 to 256 (default 128).
-- `threads`: generation threads, 0 = half the cores minus one. They run at a lower OS priority on Linux.
+- `threads`: generation threads. 0 uses half the cores minus one, with at most one thread per 2 GB of heap
+  (1 GB for the built-in renderer). Threads run at a lower OS priority on Linux.
 - `gpuTerrain` (experimental, off by default) uses an OpenCL 1.2 GPU for Overworld terrain noise at 2, 4 and 8
   blocks per voxel. Workers sample climate and surface materials while the GPU computes density. The smallest
   corner grids stay on CPU. Fast and Fastest also batch 16-block columns for GPU sampling. Unsupported
