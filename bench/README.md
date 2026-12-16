@@ -89,6 +89,15 @@ To run a single sample in a dev world, use Java arguments
 `-Dseedlod.debug=true -Dseedlod.compareSimd=true`
 and run `/seedlodbench run 2 24 1` in the Overworld. This comparison always uses one worker.
 
+The built-in renderer generates tiles without the light array. To check that it changes nothing
+else, start the dev server with `-Dseedlod.debug=true -Dseedlod.compareNative=true` and run
+`/seedlodbench run 0 16 1`. The level is ignored. Each level from 0 to 4 generates 64 groups
+on one worker, first untimed to fill the shared structure cache, then timed with default and native
+generators alternating. It fails unless block states, biomes, tints, column bounds and the
+highest solid voxel all match. The mesher reads only these fields, so its output cannot change.
+The report lists ms per tile, MiB allocated per group and heap kept by each generator after
+the sweep. Add `-Dseedlod.distantMode=FASTEST` or `-Dseedlod.structures=false` for other presets.
+
 The prebuilt libraries come from [perlin.c](../native/perlin.c). To regenerate all six from
 any host with Zig 0.14.1 on PATH, run `python3 native/build.py` and repeat `checkSimd`.
 Set `ZIG` to an absolute compiler path if necessary. Keep floating point contraction disabled

@@ -82,7 +82,7 @@ final class BakedStructure {
 		int oy = (this.minY >> lvl) - tile.voxelMinY;
 		int oz = (this.minZ >> lvl) - tile.voxelZ;
 		@Nullable BlockState[] states = tile.states;
-		byte[] light = tile.light;
+		byte @Nullable [] light = tile.light;
 		@Nullable BlockState[] palette = this.palette;
 
 		for (long v : voxels) {
@@ -99,14 +99,14 @@ final class BakedStructure {
 			if (state == null) {
 				if (states[idx] != null) {
 					states[idx] = null;
-					light[idx] = 15;
+					if (light != null) light[idx] = 15;
 					tile.invalidateRock(column, vy);
 					touched.set(column);
 				}
 			} else {
 				states[idx] = state;
 				int bl = (int) ((v >>> 42) & 0xFL);
-				light[idx] = (byte) (15 | (bl << 4));
+				if (light != null) light[idx] = (byte) (15 | (bl << 4));
 				tile.recordWrite(column, vy, true);
 				touched.set(column);
 			}
@@ -125,7 +125,7 @@ final class BakedStructure {
 		int voxelsY = tile.voxelsY;
 		int maxDepth = Math.max(1, MAX_BEARD_DEPTH >> lvl);
 		@Nullable BlockState[] states = tile.states;
-		byte[] light = tile.light;
+		byte @Nullable [] light = tile.light;
 
 		for (int i = 0; i < beards.length; i += 5) {
 			int vx0 = Math.max(0, (beards[i] >> lvl) - tile.voxelX);
@@ -159,7 +159,7 @@ final class BakedStructure {
 					BlockState sub = subsurface(top);
 					for (int y = groundVy + 1; y <= floorVy; y++) {
 						states[base + y] = y == floorVy ? top : sub;
-						light[base + y] = 0;
+						if (light != null) light[base + y] = 0;
 					}
 					tile.recordWrite(column, groundVy + 1, false);
 					tile.recordWrite(column, floorVy, true);

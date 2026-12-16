@@ -28,8 +28,11 @@ public final class Tile {
 	public final int voxelsY;
 	/** Null is air. */
 	public final @Nullable BlockState[] states;
-	/** Light per voxel, packed the way Voxy stores it: sky | block << 4. */
-	public final byte[] light;
+	/**
+	 * Light per voxel, packed the way Voxy stores it: sky | block << 4. Null for the native renderer, which never
+	 * reads it: at level 0 it is a fifth of the tile arrays.
+	 */
+	public final byte @Nullable [] light;
 	/** Surface biome per column, x + z * 32. */
 	public final Holder<Biome>[] biomes;
 	/** Biome Voxy tints each column with: {@link #biomes} dithered across borders, so they blend from afar. */
@@ -46,16 +49,16 @@ public final class Tile {
 	}
 
 	Tile(int lvl, int voxelX, int voxelZ, int size, int voxelMinY, int voxelsY) {
-		this(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, null, false);
+		this(lvl, voxelX, voxelZ, size, voxelMinY, voxelsY, true, null, false);
 	}
 
 	/**
 	 * Like a fresh tile, but on {@code spare}'s arrays when they're the right size (the generator recycles them:
 	 * a level 0 group is megabytes, and allocating that per group kept the GC busy). {@code clear} empties them;
-	 * pass false only when every voxel and column is written anyway.
+	 * pass false only when every voxel and column is written anyway. Without {@code lit} there is no light array.
 	 */
 	@SuppressWarnings("unchecked")
-	Tile(int lvl, int voxelX, int voxelZ, int size, int voxelMinY, int voxelsY, @Nullable Tile spare, boolean clear) {
+	Tile(int lvl, int voxelX, int voxelZ, int size, int voxelMinY, int voxelsY, boolean lit, @Nullable Tile spare, boolean clear) {
 		this.lvl = lvl;
 		this.tileX = Math.floorDiv(voxelX, SIZE);
 		this.tileZ = Math.floorDiv(voxelZ, SIZE);
@@ -64,7 +67,7 @@ public final class Tile {
 		this.voxelZ = voxelZ;
 		this.voxelMinY = voxelMinY;
 		this.voxelsY = voxelsY;
-		if (spare != null && spare.size == size && spare.voxelsY == voxelsY) {
+		if (spare != null && spare.size == size && spare.voxelsY == voxelsY && (spare.light != null) == lit) {
 			this.states = spare.states;
 			this.light = spare.light;
 			this.biomes = spare.biomes;
@@ -75,7 +78,7 @@ public final class Tile {
 				int clearTop = Math.min(voxelsY - 1, spare.maxSolidY);
 				if (clearTop >= voxelsY - 1) {
 					Arrays.fill(this.states, null);
-					Arrays.fill(this.light, (byte) 15);
+					if (this.light != null) Arrays.fill(this.light, (byte) 15);
 				} else if (clearTop >= 0) {
 					int cols = size * size;
 					for (int col = 0; col < cols; col++) {
@@ -84,7 +87,7 @@ public final class Tile {
 							int base = col * voxelsY;
 							int end = Math.min(voxelsY, ct + 1);
 							Arrays.fill(this.states, base, base + end, null);
-							Arrays.fill(this.light, base, base + end, (byte) 15);
+							if (this.light != null) Arrays.fill(this.light, base, base + end, (byte) 15);
 						}
 					}
 				}
@@ -93,8 +96,8 @@ public final class Tile {
 			}
 		} else {
 			this.states = new BlockState[size * size * voxelsY];
-			this.light = new byte[size * size * voxelsY];
-			Arrays.fill(this.light, (byte) 15);
+			this.light = lit ? new byte[size * size * voxelsY] : null;
+			if (this.light != null) Arrays.fill(this.light, (byte) 15);
 			this.biomes = new Holder[size * size];
 			this.tints = new Holder[size * size];
 			this.colTop = new int[size * size];
@@ -126,8 +129,10 @@ public final class Tile {
 		void accept(int bottom, int top, @Nullable BlockState state, int light);
 	}
 
-	/** Stream a column directly into a renderer. Skip the known uniform sky and rock interiors. */
+	/** Stream a column directly into a renderer. Skip the known uniform sky and rock interiors. Lit tiles only. */
 	public void forEachRun(int column, RunConsumer sink) {
+		byte @Nullable [] lights = this.light;
+		if (lights == null) throw new IllegalStateException("Tile generated without light");
 		int base = column * this.voxelsY;
 		int end = this.voxelsY;
 		int sky = this.colTop[column] + 1;
@@ -135,9 +140,9 @@ public final class Tile {
 		while (end > 0) {
 			int y = end - 1;
 			BlockState state = this.states[base + y];
-			byte light = this.light[base + y];
+			byte light = lights[base + y];
 			if (y >= sky) y = sky;
-			while (y > 0 && this.states[base + y - 1] == state && this.light[base + y - 1] == light) {
+			while (y > 0 && this.states[base + y - 1] == state && lights[base + y - 1] == light) {
 				if (--y <= rock) {
 					y = 0;
 					break;
@@ -202,9 +207,11 @@ public final class Tile {
 
 	/**
 	 * Recomputes a column's light the way the terrain pass sets it: open sky in air, darker with depth in fluid.
-	 * Solid voxels keep theirs.
+	 * Solid voxels keep theirs. Nothing to do without a light array.
 	 */
 	void relight(int column, int seaLevel) {
+		byte @Nullable [] light = this.light;
+		if (light == null) return;
 		int base = column * this.voxelsY, step = 1 << this.lvl;
 		int fluidTop = Integer.MIN_VALUE;
 		for (int y = this.voxelsY - 1; y >= 0; y--) {
@@ -212,18 +219,20 @@ public final class Tile {
 			int top = (this.voxelMinY + y + 1) * step;
 			if (state == null) {
 				fluidTop = Integer.MIN_VALUE;
-				this.light[base + y] = 15;
+				light[base + y] = 15;
 			} else if (!state.getFluidState().isEmpty()) {
 				// The sea's surface is at sea level even where a coarse voxel reaches above it.
 				if (fluidTop == Integer.MIN_VALUE) fluidTop = top - step + (step >> 1) < seaLevel ? Math.min(top, seaLevel) : top;
-				this.light[base + y] = (byte) Math.clamp(15 - (fluidTop - top), 0, 15);
+				light[base + y] = (byte) Math.clamp(15 - (fluidTop - top), 0, 15);
 			}
 		}
 	}
 
 	/** The regular tile (tileX, tileZ) out of this wider one, on {@code spare}'s arrays if they fit. */
 	Tile cut(int tileX, int tileZ, @Nullable Tile spare) {
-		Tile out = new Tile(this.lvl, tileX * SIZE, tileZ * SIZE, SIZE, this.voxelMinY, this.voxelsY, spare, false);
+		byte @Nullable [] srcLight = this.light;
+		Tile out = new Tile(this.lvl, tileX * SIZE, tileZ * SIZE, SIZE, this.voxelMinY, this.voxelsY, srcLight != null, spare, false);
+		byte @Nullable [] dstLight = out.light;
 		int offsetX = tileX * SIZE - this.voxelX, offsetZ = tileZ * SIZE - this.voxelZ;
 		int[] srcRockArr = this.rockTop;
 		int[] dstRockArr = out.rockTop;
@@ -249,11 +258,11 @@ public final class Tile {
 				if (copyLen > copyStart) {
 					int len = copyLen - copyStart;
 					System.arraycopy(this.states, from + copyStart, out.states, to + copyStart, len);
-					System.arraycopy(this.light, from + copyStart, out.light, to + copyStart, len);
+					if (srcLight != null) System.arraycopy(srcLight, from + copyStart, dstLight, to + copyStart, len);
 				}
 				if (clearEnd > copyLen) {
 					Arrays.fill(out.states, to + copyLen, to + clearEnd, null);
-					Arrays.fill(out.light, to + copyLen, to + clearEnd, (byte) 15);
+					if (dstLight != null) Arrays.fill(dstLight, to + copyLen, to + clearEnd, (byte) 15);
 				}
 				dstTopArr[dstCol] = srcTop;
 				dstRockArr[dstCol] = srcRock;

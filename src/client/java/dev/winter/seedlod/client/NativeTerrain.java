@@ -133,7 +133,7 @@ final class NativeTerrain implements AutoCloseable {
 		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.blocks);
 		ColumnSlab.Builder columns = new ColumnSlab.Builder();
 		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(this.config.biomeBlend)
-				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain)) {
+				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain).withNativeOutput()) {
 			while (!this.closed) {
 				Node node = this.jobs.poll(2, TimeUnit.SECONDS);
 				if (node == null) {
