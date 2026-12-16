@@ -130,7 +130,7 @@ public final class NativeRenderer {
 	}
 
 	static String status() {
-		return terrain == null ? "not running" : terrain.status() + ", " + draws + " draws, " + quads + " quads, " + horizon.renders + " refreshes, " + horizon.hits + " reuses, " + mask.readyColumns + " built columns";
+		return terrain == null ? "not running" : terrain.status() + ", " + draws + " draws, " + quads + " quads, " + horizon.renders + " refreshes, " + horizon.hits + " reuses, " + mask.readyColumns + " built columns (" + mask.stalledColumns + " culled)";
 	}
 
 	static void stop() {
