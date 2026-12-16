@@ -8,6 +8,7 @@ import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -33,6 +34,8 @@ final class HandoffMask implements AutoCloseable {
 	private final ByteBuffer staging = MemoryUtil.memAlloc(SIZE * SIZE);
 	private boolean dirty = true;
 	int readyColumns;
+	/** Changes whenever any column changes state, so a cached image never mixes two masks. */
+	long version;
 
 	void unload(ChunkPos pos) {
 		this.bands.remove(pos.pack());
@@ -52,7 +55,7 @@ final class HandoffMask implements AutoCloseable {
 					int x = cx + dx, z = cz + dz;
 					double ox = (x << 4) + 8 - camera.x, oz = (z << 4) + 8 - camera.z;
 					if (ox * ox + oz * oz > limit) continue;
-					byte state = state(mc, level.getChunkSource().getChunkNow(x, z), x, z);
+					byte state = state(mc, level, x, z);
 					this.cells[(x & SIZE - 1) + SIZE * (z & SIZE - 1)] = state;
 					if (state == BUILT) this.readyColumns++;
 				}
@@ -61,18 +64,19 @@ final class HandoffMask implements AutoCloseable {
 		if (!Arrays.equals(this.cells, this.uploaded)) {
 			System.arraycopy(this.cells, 0, this.uploaded, 0, this.cells.length);
 			this.dirty = true;
+			this.version++;
 		}
 	}
 
-	private byte state(Minecraft mc, @Nullable LevelChunk chunk, int x, int z) {
-		if (chunk == null || chunk.isEmpty()) return 0;
-		long key = ChunkPos.pack(x, z);
-		int band = this.bands.getOrDefault(key, Integer.MIN_VALUE);
-		if (band == Integer.MIN_VALUE) {
-			band = band(chunk);
-			this.bands.put(key, band);
-		}
+	private byte state(Minecraft mc, ClientLevel level, int x, int z) {
+		int band = band(level, x, z);
+		if (band == Integer.MIN_VALUE) return 0;
 		int water = (byte) (band >> 24), low = (byte) (band >> 16), high = (byte) (band >> 8);
+		// A plateau exposes its cliff walls down to the lower neighbouring surface.
+		for (int side = 0; side < 4; side++) {
+			int neighbour = band(level, x + (side == 0 ? 1 : side == 1 ? -1 : 0), z + (side == 2 ? 1 : side == 3 ? -1 : 0));
+			if (neighbour != Integer.MIN_VALUE) low = Math.min(low, (byte) (neighbour >> 16));
+		}
 		boolean all = true;
 		for (int section = low; section <= high && all; section++) all = built(mc, x, section, z);
 		if (all) return BUILT;
@@ -83,14 +87,25 @@ final class HandoffMask implements AutoCloseable {
 		return mc.levelRenderer.isSectionCompiledAndVisible(this.cursor.set(x << 4, section << 4, z << 4), 0);
 	}
 
+	private int band(ClientLevel level, int x, int z) {
+		long key = ChunkPos.pack(x, z);
+		int band = this.bands.getOrDefault(key, Integer.MIN_VALUE);
+		if (band != Integer.MIN_VALUE) return band;
+		LevelChunk chunk = level.getChunkSource().getChunkNow(x, z);
+		if (chunk == null || chunk.isEmpty()) return Integer.MIN_VALUE;
+		band = band(chunk);
+		this.bands.put(key, band);
+		return band;
+	}
+
 	// Sample the top surface and any seabed below it. Underground sections can stay unbuilt.
 	private int band(LevelChunk chunk) {
 		int low = Integer.MAX_VALUE, high = Integer.MIN_VALUE, water = Integer.MIN_VALUE;
 		int baseX = chunk.getPos().getMinBlockX(), baseZ = chunk.getPos().getMinBlockZ();
 		for (int i = 0; i < 25; i++) {
 			int lx = Math.min(15, (i % 5) * 4), lz = Math.min(15, (i / 5) * 4);
-			// The heightmap stores the first air block above the surface.
-			int top = Math.max(chunk.getMinY(), chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz) - 1);
+			// The highest occupied block, or one below the world for an empty column.
+			int top = Math.max(chunk.getMinY(), chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
 			int bottom = top;
 			while (bottom > chunk.getMinY() && !chunk.getFluidState(this.cursor.set(baseX + lx, bottom, baseZ + lz)).isEmpty()) bottom--;
 			if (bottom < top) water = Math.max(water, top);

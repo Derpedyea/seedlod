@@ -196,7 +196,7 @@ public final class NativeRenderer {
 		terrain.update(camera.pos, near, visible, horizon.pending());
 		if (visible.isEmpty()) return;
 		Part part = horizon.prepare(camera, view, mc.gameRenderer.mainRenderTarget(),
-			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion);
+			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion + mask.version);
 		if (part != Part.REUSE) {
 			var target = horizon.target(part);
 			boolean resume = part == Part.SECOND;
