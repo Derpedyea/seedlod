@@ -1,7 +1,9 @@
 package dev.winter.seedlod.client;
 
+import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -51,6 +53,13 @@ final class ChunkSurface {
 		if (s == null && b == null) return -1;
 		int level = s == null ? 15 : s.get(x & 15, y & 15, z & 15);
 		return level << 4 | (b == null ? 0 : b.get(x & 15, y & 15, z & 15));
+	}
+
+	// Quart coordinates, relative to the bottom of this chunk.
+	@Nullable Holder<Biome> biome(int x, int y, int z) {
+		int index = y >> 2;
+		if (index < 0 || index >= sections.length || sections[index] == null) return null;
+		return sections[index].getNoiseBiome(x & 3, y & 3, z & 3);
 	}
 
 	int height(int x, int z) {

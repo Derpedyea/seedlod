@@ -23,7 +23,8 @@ public final class FaceRunsTest {
 		checkHandoff();
 		checkOcclusion();
 		checkSkips();
-		System.out.println("Model merge, ambient occlusion and draw range checks passed");
+		TerrainTintsTest.check();
+		System.out.println("Model merge, ambient occlusion, biome tint and draw range checks passed");
 	}
 
 	private static void checkUV(int n, int orientation) {
