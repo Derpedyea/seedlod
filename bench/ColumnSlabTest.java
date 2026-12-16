@@ -28,9 +28,37 @@ final class ColumnSlabTest {
 		System.out.println("Column slab checks passed");
 	}
 
+	static final Holder<Biome>[] HOLDERS = holders(300);
+
 	@SuppressWarnings("unchecked")
+	private static Holder<Biome>[] holders(int count) {
+		Holder<Biome>[] holders = new Holder[count];
+		for (int i = 0; i < count; i++) holders[i] = (Holder<Biome>) (Holder<?>) Holder.direct(i);
+		return holders;
+	}
+
 	private static void check(int lvl, BlockState rock, BlockState[] mix, boolean wide) throws ReflectiveOperationException {
-		var random = new Random(7 + lvl * 2 + (wide ? 1 : 0));
+		Tile[] group = group(lvl, rock, mix, wide, new Random(7 + lvl * 2 + (wide ? 1 : 0)));
+		ColumnSlab slab = new ColumnSlab.Builder().build(group, rock);
+		if (slab.lvl != lvl || slab.voxelX != group[0].voxelX || slab.voxelZ != group[0].voxelZ || slab.voxelMinY != group[0].voxelMinY)
+			throw new AssertionError("origin");
+		int voxelsY = group[0].voxelsY;
+		for (int cell = 0; cell < SurfaceMesh.CELLS; cell++) {
+			int x = cell % SIDE, z = cell / SIDE;
+			Tile tile = group[x / Tile.SIZE + 2 * (z / Tile.SIZE)];
+			int col = x % Tile.SIZE + z % Tile.SIZE * Tile.SIZE;
+			if (slab.top(cell) != tile.columnTop(col)) throw new AssertionError("top " + cell);
+			if (slab.biome(cell) != tile.biomes[col]) throw new AssertionError("biome " + cell);
+			int solid = slab.rockTop(cell);
+			if (solid != tile.columnRockTop(col) && solid != -1) throw new AssertionError("rock " + cell);
+			for (int y = 0; y < voxelsY; y++) {
+				if (slab.state(cell, y) != tile.states[col * voxelsY + y]) throw new AssertionError("state " + cell + " " + y);
+			}
+		}
+	}
+
+	/** Random columns: some empty, some with a broken interior, and over 256 states and biomes when wide. */
+	static Tile[] group(int lvl, BlockState rock, BlockState[] mix, boolean wide, Random random) throws ReflectiveOperationException {
 		int voxelMinY = Math.floorDiv(-64, 1 << lvl), voxelsY = Math.ceilDiv(384, 1 << lvl);
 		Constructor<Tile> make = Tile.class.getDeclaredConstructor(int.class, int.class, int.class, int.class, int.class);
 		make.setAccessible(true);
@@ -38,8 +66,7 @@ final class ColumnSlabTest {
 		colTop.setAccessible(true);
 		rockTop.setAccessible(true);
 		var all = BlockStates.all(wide, mix);
-		Holder<Biome>[] holders = new Holder[300];
-		for (int i = 0; i < holders.length; i++) holders[i] = (Holder<Biome>) (Holder<?>) Holder.direct(i);
+		Holder<Biome>[] holders = HOLDERS;
 		Tile[] group = new Tile[4];
 		for (int t = 0; t < 4; t++) {
 			Tile tile = group[t] = make.newInstance(lvl, 10 + (t & 1), -3 + (t >> 1), voxelMinY, voxelsY);
@@ -59,24 +86,10 @@ final class ColumnSlabTest {
 				tile.tints[col] = holders[random.nextInt(wide ? holders.length : 7)];
 			}
 		}
-		ColumnSlab slab = new ColumnSlab.Builder().build(group, rock);
-		if (slab.lvl != lvl || slab.voxelX != group[0].voxelX || slab.voxelZ != group[0].voxelZ || slab.voxelMinY != voxelMinY)
-			throw new AssertionError("origin");
-		for (int cell = 0; cell < SurfaceMesh.CELLS; cell++) {
-			int x = cell % SIDE, z = cell / SIDE;
-			Tile tile = group[x / Tile.SIZE + 2 * (z / Tile.SIZE)];
-			int col = x % Tile.SIZE + z % Tile.SIZE * Tile.SIZE;
-			if (slab.top(cell) != tile.columnTop(col)) throw new AssertionError("top " + cell);
-			if (slab.biome(cell) != tile.biomes[col]) throw new AssertionError("biome " + cell);
-			int solid = slab.rockTop(cell);
-			if (solid != tile.columnRockTop(col) && solid != -1) throw new AssertionError("rock " + cell);
-			for (int y = 0; y < voxelsY; y++) {
-				if (slab.state(cell, y) != tile.states[col * voxelsY + y]) throw new AssertionError("state " + cell + " " + y);
-			}
-		}
+		return group;
 	}
 
-	private static final class BlockStates {
+	static final class BlockStates {
 		static BlockState[] all(boolean wide, BlockState[] mix) {
 			if (!wide) return mix;
 			var states = Blocks.REDSTONE_WIRE.getStateDefinition().getPossibleStates();

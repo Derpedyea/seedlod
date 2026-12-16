@@ -40,11 +40,20 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
 - Workers keep a compact copy of each generated area's surface columns, up to 96 MiB by default
   (`-Dseedlod.slabCacheMiB`, at most 1/16 of the heap). Chunk snapshots, Cutout Leaves and resource
   reloads then rebuild only the meshes. Areas evicted from the cache are generated again.
+- Terrain generated from the seed is also saved to disk, so rejoining a world, changing dimension or
+  restarting the game loads it instead of generating it again. The cache lives in
+  `<game folder>/seedlod/cache/<world or server>/<dimension>/<key>/`. Folder names are hashes and don't
+  contain the save name or server address. The key covers the seed, generator, data packs, every loaded
+  mod and its version, and the `distantMode`, `structures`, `biomeBlend` and `gpuTerrain` settings, so any
+  change starts a new folder instead of loading mismatched terrain. Damaged files are detected and
+  regenerated. The cache is limited to 1 GiB in total (`-Dseedlod.diskCacheMiB`), and the least recently
+  used regions are removed first. Chunk snapshots are never written. `/seedlod regen` deletes the
+  current world's folder. Delete `seedlod/cache` to clear everything, or set `diskCache` to false.
 - Finer levels stay loaded slightly past their switch distance, and recently dropped meshes stay on the
   GPU (up to 32 MiB) so moving back and forth doesn't regenerate them. Workers build the closest areas
   first and favor terrain in front of the camera.
-- Use `/seedlod status` for queued work, GPU mesh memory, the column cache, draw calls and GPU sampling
-  counts. Use `/seedlod regen` to rebuild terrain in range from the seed.
+- Use `/seedlod status` for queued work, GPU mesh memory, the column and disk caches, draw calls and GPU
+  sampling counts. Use `/seedlod regen` to rebuild terrain in range from the seed.
 
 ### CPU SIMD on ARM64 and x86-64
 
@@ -148,6 +157,7 @@ Also in game: Mod Menu → Seed LOD (needs Cloth Config). The built-in renderer 
   smoother from afar and grainier up close. Applies to newly generated terrain; `/seedlod regen` redoes the rest.
 - `structures`: place surface structures in distant terrain (default true). Applies to newly generated terrain;
   `/seedlod regen` redoes the rest.
+- `diskCache`: save terrain the built-in renderer generates from the seed under `seedlod/cache` (default true).
 
 ## Voxy commands
 

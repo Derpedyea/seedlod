@@ -20,7 +20,10 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import net.minecraft.world.phys.Vec3;
 import org.jspecify.annotations.Nullable;
 import org.lwjgl.system.MemoryUtil;
@@ -49,6 +52,9 @@ final class NativeTerrain implements AutoCloseable {
 	private final Map<Long, LevelChunk> pendingCaptures = new LinkedHashMap<>();
 	private final List<Node> roots = new ArrayList<>();
 	private final SlabCache slabs = new SlabCache(SlabCache.BUDGET);
+	// Second tier behind slabs. Opening hashes a test tile, so workers wait for it once.
+	private final CompletableFuture<@Nullable DiskCache> disk;
+	private volatile boolean diskWaited;
 	private final JobQueue jobs = new JobQueue(this::cost);
 	// Render thread only. Resident nodes outside the tree, oldest first, still counted in gpuBytes.
 	private final LinkedHashMap<Key, Node> retained = new LinkedHashMap<>();
@@ -120,8 +126,9 @@ final class NativeTerrain implements AutoCloseable {
 		}
 	}
 
-	NativeTerrain(WorldgenView view, SeedLodConfig config, TerrainModels models, ClientChunkCache chunkSource) {
+	NativeTerrain(WorldgenView view, SeedLodConfig config, TerrainModels models, ClientChunkCache chunkSource, DiskCache.@Nullable Origin origin) {
 		this.chunkSource = chunkSource;
+		this.disk = config.diskCache && origin != null ? DiskCache.open(view, config, origin) : CompletableFuture.completedFuture(null);
 		this.models = models;
 		this.view = view;
 		this.config = config;
@@ -147,13 +154,18 @@ final class NativeTerrain implements AutoCloseable {
 				Key key = node.key;
 				try {
 					long before = gen.gpuGrids();
-					// Detail, leaves and model changes only need a new mesh. Generate on a cache miss.
+					// Detail, leaves and model changes only need a new mesh. Generate on a miss in both caches.
 					ColumnSlab slab = this.slabs.get(key);
 					if (slab == null) {
-						try {
-							slab = columns.build(gen.generateGroup(key.level, key.x, key.z), this.view.defaultBlock);
-						} finally {
-							gen.trimBuffers();
+						DiskCache disk = disk();
+						slab = disk != null ? disk.read(key) : null;
+						if (slab == null) {
+							try {
+								slab = columns.build(gen.generateGroup(key.level, key.x, key.z), this.view.defaultBlock);
+							} finally {
+								gen.trimBuffers();
+							}
+							if (disk != null) disk.write(key, slab);
 						}
 						this.slabs.put(key, slab);
 					}
@@ -170,6 +182,26 @@ final class NativeTerrain implements AutoCloseable {
 		} catch (InterruptedException stopped) {
 			Thread.currentThread().interrupt();
 		}
+	}
+
+	// Wait once for the key so the first nodes can come from disk. A slow open only delays the cache.
+	private @Nullable DiskCache disk() throws InterruptedException {
+		if (!this.diskWaited) {
+			try {
+				this.disk.get(30, TimeUnit.SECONDS);
+			} catch (ExecutionException | TimeoutException ignored) {
+				// Generate without the disk tier until it opens.
+			}
+			this.diskWaited = true;
+		}
+		return this.disk.getNow(null);
+	}
+
+	/** For /seedlod regen. The folder goes once this session's queued writes finish. */
+	void clearDisk() {
+		this.disk.thenAccept(cache -> {
+			if (cache != null) cache.clear();
+		});
 	}
 
 	// Fabric fires CHUNK_LOAD before vanilla queues that packet's light update.
@@ -475,9 +507,15 @@ final class NativeTerrain implements AutoCloseable {
 	}
 
 	String status() {
-		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU, %d meshes uploaded, %d GPU grids, %d retained, %s",
+		return String.format("native, %d chunks, %d nodes, %d queued, %.1f MiB GPU, %d meshes uploaded, %d GPU grids, %d retained, %s, %s",
 			this.radius / 16, this.nodes.size(), this.jobs.size(), this.gpuBytes / 1048576.0, this.uploaded, this.gpuGrids,
-			this.retained.size(), this.slabs.status());
+			this.retained.size(), this.slabs.status(), diskStatus());
+	}
+
+	private String diskStatus() {
+		if (!this.disk.isDone()) return "disk opening";
+		DiskCache cache = this.disk.getNow(null);
+		return cache == null ? "disk off" : cache.status();
 	}
 
 	@Override public void close() {
@@ -491,6 +529,9 @@ final class NativeTerrain implements AutoCloseable {
 		this.jobs.clear();
 		this.ready.clear();
 		this.slabs.clear();
+		this.disk.thenAccept(cache -> {
+			if (cache != null) cache.close();
+		});
 		MemoryUtil.memFree(this.staging);
 		SeedLod.LOG.info("Seed LOD stopped, {}", status());
 	}

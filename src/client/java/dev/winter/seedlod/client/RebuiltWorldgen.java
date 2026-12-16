@@ -70,6 +70,10 @@ final class RebuiltWorldgen implements AutoCloseable {
 		this.payload = payload;
 	}
 
+	SeedPayload payload() {
+		return this.payload;
+	}
+
 	/** Slow (a few seconds, reads every data pack); run off the main thread. */
 	static RebuiltWorldgen load(SeedPayload payload) throws Exception {
 		// A world-folder pack source is what makes Fabric add the mods' data packs to the repository.

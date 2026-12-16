@@ -2,6 +2,9 @@ package dev.winter.seedlod.client;
 
 import dev.winter.seedlod.gen.Tile;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import java.io.DataInput;
+import java.io.DataOutput;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -73,8 +76,146 @@ final class ColumnSlab {
 		this.biomePalette = from.biomeList.toArray(new Holder[0]);
 		this.tints = Ids.of(from.tintIds, CELLS, this.biomePalette.length);
 		this.biomes = Ids.of(from.biomeIds, CELLS, this.biomePalette.length);
-		this.bytes = 128 + (this.small != null ? count : 2L * count) + 8L * CELLS + this.tints.bytes() + this.biomes.bytes()
+		this.bytes = bytes(count);
+	}
+
+	private ColumnSlab(int lvl, int voxelX, int voxelZ, int voxelMinY, BlockState rock, BlockState[] states, char[] data, int count,
+			short[] tops, short[] rocks, Holder<Biome>[] biomePalette, Ids tints, Ids biomes) {
+		this.lvl = lvl;
+		this.voxelX = voxelX;
+		this.voxelZ = voxelZ;
+		this.voxelMinY = voxelMinY;
+		this.rock = rock;
+		this.states = states;
+		if (states.length <= 256) {
+			this.small = new byte[count];
+			for (int i = 0; i < count; i++) this.small[i] = (byte) data[i];
+			this.wide = null;
+		} else {
+			this.small = null;
+			this.wide = data;
+		}
+		System.arraycopy(tops, 0, this.tops, 0, CELLS);
+		System.arraycopy(rocks, 0, this.rocks, 0, CELLS);
+		// Builder order: tile-major quadrants of 32x32 columns.
+		int at = 0;
+		for (int t = 0; t < 4; t++) {
+			int origin = (t & 1) * Tile.SIZE + (t >> 1) * Tile.SIZE * SIDE;
+			for (int col = 0; col < Tile.SIZE * Tile.SIZE; col++) {
+				int cell = origin + col % Tile.SIZE + col / Tile.SIZE * SIDE;
+				this.offsets[cell] = at;
+				at += Math.max(0, tops[cell] - rocks[cell]);
+			}
+		}
+		this.biomePalette = biomePalette;
+		this.tints = tints;
+		this.biomes = biomes;
+		this.bytes = bytes(count);
+	}
+
+	private long bytes(int count) {
+		return 128 + (this.small != null ? count : 2L * count) + 8L * CELLS + this.tints.bytes() + this.biomes.bytes()
 			+ 4L * (this.states.length + this.biomePalette.length);
+	}
+
+	/** Names a block state or biome for storage. Null means it can't be saved. */
+	interface Namer<T> {
+		@Nullable String name(T value);
+	}
+
+	/** Finds a stored name in the current game. Null means it no longer exists. */
+	interface Resolver<T> {
+		@Nullable T resolve(String name);
+	}
+
+	/**
+	 * Writes the slab with its palettes as names, since raw state and biome ids change with the mod set.
+	 * Offsets aren't stored: each column's length follows from its top and rock top.
+	 */
+	void write(DataOutput out, Namer<BlockState> blocks, Namer<Holder<Biome>> biomeNames) throws IOException {
+		out.writeInt(this.lvl);
+		out.writeInt(this.voxelX);
+		out.writeInt(this.voxelZ);
+		out.writeInt(this.voxelMinY);
+		out.writeUTF(name(blocks, this.rock));
+		out.writeInt(this.states.length);
+		for (int i = 1; i < this.states.length; i++) out.writeUTF(name(blocks, this.states[i]));
+		out.writeInt(this.biomePalette.length);
+		for (Holder<Biome> biome : this.biomePalette) out.writeUTF(name(biomeNames, biome));
+		// Neighbouring tops are close, so deltas compress far better than raw heights.
+		short last = 0;
+		for (short top : this.tops) {
+			out.writeShort(top - last);
+			last = top;
+		}
+		for (short rock : this.rocks) out.writeShort(rock);
+		int count = this.small != null ? this.small.length : this.wide.length;
+		out.writeInt(count);
+		if (this.small != null) out.write(this.small);
+		else for (char id : this.wide) out.writeChar(id);
+		writeIds(out, this.tints);
+		writeIds(out, this.biomes);
+	}
+
+	private static <T> String name(Namer<T> namer, T value) throws IOException {
+		String name = namer.name(value);
+		if (name == null) throw new IOException("No stable name for " + value);
+		return name;
+	}
+
+	private static void writeIds(DataOutput out, Ids ids) throws IOException {
+		if (ids.small != null) out.write(ids.small);
+		else for (char id : ids.wide) out.writeChar(id);
+	}
+
+	/** Throws on anything inconsistent or unknown, so a damaged or outdated record reads as a miss. */
+	@SuppressWarnings("unchecked")
+	static ColumnSlab read(DataInput in, Resolver<BlockState> blocks, Resolver<Holder<Biome>> biomeNames) throws IOException {
+		int lvl = in.readInt(), voxelX = in.readInt(), voxelZ = in.readInt(), voxelMinY = in.readInt();
+		BlockState rock = resolve(blocks, in.readUTF());
+		int stateCount = in.readInt();
+		if (stateCount < 1 || stateCount > Character.MAX_VALUE + 1) throw new IOException("state palette " + stateCount);
+		BlockState[] states = new BlockState[stateCount];
+		for (int i = 1; i < stateCount; i++) states[i] = resolve(blocks, in.readUTF());
+		int biomeCount = in.readInt();
+		if (biomeCount < 1 || biomeCount > Character.MAX_VALUE + 1) throw new IOException("biome palette " + biomeCount);
+		Holder<Biome>[] biomePalette = new Holder[biomeCount];
+		for (int i = 0; i < biomeCount; i++) biomePalette[i] = resolve(biomeNames, in.readUTF());
+		short[] tops = new short[CELLS], rocks = new short[CELLS];
+		short last = 0;
+		for (int cell = 0; cell < CELLS; cell++) tops[cell] = last = (short) (last + in.readShort());
+		long expected = 0;
+		for (int cell = 0; cell < CELLS; cell++) {
+			rocks[cell] = in.readShort();
+			if (tops[cell] < -1 || rocks[cell] < -1 || rocks[cell] >= 0 && rocks[cell] > tops[cell]) throw new IOException("column " + cell);
+			expected += Math.max(0, tops[cell] - rocks[cell]);
+		}
+		int count = in.readInt();
+		if (count != expected) throw new IOException("voxel count " + count + " != " + expected);
+		char[] data = new char[count];
+		boolean small = stateCount <= 256;
+		for (int i = 0; i < count; i++) {
+			int id = small ? in.readUnsignedByte() : in.readChar();
+			if (id >= stateCount) throw new IOException("state id " + id);
+			data[i] = (char) id;
+		}
+		Ids tints = readIds(in, biomeCount), biomes = readIds(in, biomeCount);
+		return new ColumnSlab(lvl, voxelX, voxelZ, voxelMinY, rock, states, data, count, tops, rocks, biomePalette, tints, biomes);
+	}
+
+	private static <T> T resolve(Resolver<T> resolver, String name) throws IOException {
+		T value = resolver.resolve(name);
+		if (value == null) throw new IOException("Unknown " + name);
+		return value;
+	}
+
+	private static Ids readIds(DataInput in, int palette) throws IOException {
+		int[] ids = new int[CELLS];
+		for (int i = 0; i < CELLS; i++) {
+			ids[i] = palette <= 256 ? in.readUnsignedByte() : in.readChar();
+			if (ids[i] >= palette) throw new IOException("biome id " + ids[i]);
+		}
+		return Ids.of(ids, CELLS, palette);
 	}
 
 	/** Upper bound on the highest non-air voxel, or -1 for an empty column. */
@@ -96,7 +237,11 @@ final class ColumnSlab {
 	}
 
 	Biome tint(int cell) {
-		return this.biomePalette[this.tints.get(cell)].value();
+		return tintBiome(cell).value();
+	}
+
+	Holder<Biome> tintBiome(int cell) {
+		return this.biomePalette[this.tints.get(cell)];
 	}
 
 	Holder<Biome> biome(int cell) {

@@ -70,6 +70,13 @@ final class ConfigScreen {
 			.setTooltip(Component.translatable("seedlod.config.structures.tooltip"))
 			.setSaveConsumer(v -> config.structures = v)
 			.build());
+		if (SeedLodClient.usesNativeRenderer()) {
+			general.addEntry(entries.startBooleanToggle(Component.translatable("seedlod.config.diskCache"), config.diskCache)
+				.setDefaultValue(true)
+				.setTooltip(Component.translatable("seedlod.config.diskCache.tooltip"))
+				.setSaveConsumer(v -> config.diskCache = v)
+				.build());
+		}
 		return builder.build();
 	}
 

@@ -107,6 +107,8 @@ public final class NativeRenderer {
 					return 1;
 				}))
 				.then(ClientCommands.literal("regen").executes(ctx -> {
+					// Saved slabs for this key would come straight back, so drop them too.
+					if (terrain != null) terrain.clearDisk();
 					stop();
 					ctx.getSource().sendFeedback(Component.literal("Seed LOD: rebuilding native terrain"));
 					return 1;
@@ -147,7 +149,7 @@ public final class NativeRenderer {
 		if (level == null || !config.enabled || level.dimensionType().hasCeiling()) return;
 		if (!SeedSource.resolve(mc, level, view -> {
 			if (active != level || terrain != null) return;
-			terrain = new NativeTerrain(view, config, TerrainModels.capture(mc), level.getChunkSource());
+			terrain = new NativeTerrain(view, config, TerrainModels.capture(mc), level.getChunkSource(), DiskCache.origin(mc));
 			updateGraphics(mc);
 			SeedLod.LOG.info("Seed LOD native renderer started for {} ({} chunks)", view.dimension.identifier(), config.nativeDistance);
 		})) active = null;
