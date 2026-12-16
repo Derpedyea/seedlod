@@ -19,7 +19,7 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Chunk columns whose vanilla sections are meshed. Inside the handoff, distant terrain
  * yields only to these columns, so unbuilt chunks never open a hole to the sky.
- * A column whose water surface is built but whose seabed is not keeps only its distant floor.
+ * The red channel tracks section readiness. Green fades the seabed near incomplete columns.
  * Vanilla and Sodium never build sections their occlusion culling rejects, so a column whose
  * surface is built stops waiting for the rest once no section has been built for a while. */
 final class HandoffMask implements AutoCloseable {
@@ -35,7 +35,7 @@ final class HandoffMask implements AutoCloseable {
 	private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
 	private @Nullable GpuTexture texture;
 	private @Nullable GpuTextureView view;
-	private final ByteBuffer staging = MemoryUtil.memAlloc(SIZE * SIZE);
+	private final ByteBuffer staging = MemoryUtil.memAlloc(2 * SIZE * SIZE);
 	private boolean dirty = true;
 	int readyColumns, stalledColumns;
 	private long tick;
@@ -175,18 +175,35 @@ final class HandoffMask implements AutoCloseable {
 		return true;
 	}
 
+	// Green is sampled at chunk corners. Keep it zero on both ends of every
+	// exposed edge, then ramp to full seabed visibility two chunks inside.
+	static int bedVisibility(byte[] cells, int x, int z) {
+		for (int radius = 1; radius <= 2; radius++) {
+			for (int dz = -radius; dz < radius; dz++) {
+				int row = SIZE * ((z + dz) & (SIZE - 1));
+				for (int dx = -radius; dx < radius; dx++) {
+					if (cells[row + ((x + dx) & (SIZE - 1))] != BUILT) return radius == 1 ? 0 : 128;
+				}
+			}
+		}
+		return 255;
+	}
+
 	/** Call outside a render pass, before any draw that samples the mask. */
 	void upload() {
 		var device = RenderSystem.getDevice();
 		if (this.texture == null) {
 			this.texture = device.createTexture("Seed LOD handoff", GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING,
-				GpuFormat.R8_UNORM, SIZE, SIZE, 1, 1);
+				GpuFormat.RG8_UNORM, SIZE, SIZE, 1, 1);
 			this.view = device.createTextureView(this.texture);
 			this.dirty = true;
 		}
 		if (this.dirty) {
 			this.staging.clear();
-			this.staging.put(this.uploaded).flip();
+			for (int i = 0; i < uploaded.length; i++) {
+				staging.put(uploaded[i]).put((byte) bedVisibility(uploaded, i % SIZE, i / SIZE));
+			}
+			staging.flip();
 			device.createCommandEncoder().writeToTexture(this.texture, this.staging, 0, 0, 0, 0, SIZE, SIZE);
 			this.dirty = false;
 		}

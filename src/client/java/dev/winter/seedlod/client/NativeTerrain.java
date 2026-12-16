@@ -144,7 +144,8 @@ final class NativeTerrain implements AutoCloseable {
 		Niceness.lowerCurrentThread(10);
 		SurfaceMesh mesher = new SurfaceMesh(this.models, this.view, this.config.biomeBlend, this.blocks);
 		ColumnSlab.Builder columns = new ColumnSlab.Builder();
-		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(this.config.biomeBlend)
+		// Native meshes blend raw biome colours. Skip the single-biome dither used by Voxy and DH.
+		try (TileGen gen = new TileGen(this.view).withStructures(this.config.structures).withBiomeBlend(0)
 				.withDistantMode(this.config.distantMode).withGpu(this.config.gpuTerrain).withNativeOutput()) {
 			while (!this.closed) {
 				Node node = this.jobs.poll(2, TimeUnit.SECONDS);
@@ -180,7 +181,7 @@ final class NativeTerrain implements AutoCloseable {
 						if (mesher.snapshot != this.models) mesher = new SurfaceMesh(this.models, this.view, this.config.biomeBlend, this.blocks);
 						Detail detail = node.detail;
 						long start = System.nanoTime();
-						var mesh = mesher.build(slab, this.view.minY, this.view.seaLevel, detail);
+						var mesh = mesher.build(slab, this.view.minY, this.view.seaLevel, detail, gen.biomeResolver());
 						long built = System.nanoTime();
 						this.meshNanos.add(built - start);
 						this.ready.put(new Ready(node, mesh, detail, mesher.snapshot, gen.gpuGrids() - before));
@@ -352,6 +353,17 @@ final class NativeTerrain implements AutoCloseable {
 		if (changed) replaceDetail(node, detail);
 	}
 
+	private double splitRadius(int size) {
+		return Math.max(size * 4.75, this.near + 168) * this.config.detail;
+	}
+
+	// Finish fading the real floor before a coarser parent can replace it.
+	// Leave room for camera travel between replans.
+	float bedRange() {
+		int parentSize = SurfaceMesh.SIDE << (SurfaceMesh.LAST_BED_LEVEL + 1);
+		return (float) Math.min(radius, splitRadius(parentSize) - 32);
+	}
+
 	private Node plan(Key key) {
 		Node node = this.nodes.get(key);
 		boolean fresh = false;
@@ -385,7 +397,7 @@ final class NativeTerrain implements AutoCloseable {
 		}
 		// Queue after the detail is attached so a worker doesn't build a surface mesh first.
 		if (fresh) enqueue(node);
-		double split = Math.max(key.size() * 4.75, this.near + 168) * this.config.detail;
+		double split = splitRadius(key.size());
 		// Prefetch slightly beyond the selection boundary, including diagonal camera
 		// movement between replans. Never enqueue children the pack cannot display.
 		split = Math.min(split, splitDistance(key, this.plannedPixels) + 48);

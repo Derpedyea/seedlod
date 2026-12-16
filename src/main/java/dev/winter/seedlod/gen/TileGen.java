@@ -192,6 +192,11 @@ public final class TileGen implements AutoCloseable {
 		return this;
 	}
 
+	/** Worker-local climate lookup for the native mesher's border samples, including disk cache hits. */
+	public BiomeResolver biomeResolver() {
+		return this.biomes;
+	}
+
 	/** How far tint biomes are blended across borders, in blocks; 0 is off. */
 	public TileGen withBiomeBlend(int blocks) {
 		this.biomeBlend = Math.clamp(blocks, 0, MAX_BIOME_BLEND);
@@ -489,7 +494,7 @@ public final class TileGen implements AutoCloseable {
 
 	public record TintOffset(int x, int z) {}
 
-	/** Use the same dither sample for generated columns and captured chunk biomes. */
+	/** Single-biome fallback for backends that cannot consume blended RGB tints. */
 	public static TintOffset tintOffset(int x, int z, int blend, int step) {
 		if (blend == 0) return new TintOffset(0, 0);
 		int spread = blend + step;

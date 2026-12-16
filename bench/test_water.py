@@ -1,10 +1,39 @@
 """Exercise the shader seam metric with known horizontal and diagonal edges."""
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_water import check_shader_edge
+from check_water import check_seabed, check_shader_edge
+
+
+class Seabed(unittest.TestCase):
+    def measure(self, brightness, ridge=110):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / 'screenshots').mkdir()
+            for name in ('settled', 'above'):
+                (run / 'screenshots' / (name + '.png')).write_bytes(bytes(16) + struct.pack('>II', 1440, 900))
+            frames = [b''.join(bytes([brightness(y)]) * 220 for y in range(height)) for height in (180, 240)]
+            frames.append((bytes([ridge]) * 48 + bytes([90]) * 64 + bytes([ridge]) * 48) * 18)
+            with patch('check_water.subprocess.check_output', side_effect=frames):
+                check_seabed(run)
+
+    def test_gradual_with_ripples(self):
+        self.measure(lambda y: 90 + y // 5 + (12 if y % 4 == 0 else 0))
+
+    def test_cutoff(self):
+        with self.assertRaisesRegex(ValueError, 'visible seabed seam'):
+            self.measure(lambda y: 90 if y < 70 else 115)
+
+    def test_opaque_lod_water(self):
+        with self.assertRaisesRegex(ValueError, 'visible sand ridges'):
+            self.measure(lambda y: 90 + y // 5, ridge=90)
+
+    def test_missing_bottom(self):
+        with self.assertRaisesRegex(ValueError, 'expected visible reef'):
+            self.measure(lambda y: 90)
 
 
 class ShaderWater(unittest.TestCase):

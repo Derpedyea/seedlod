@@ -1,7 +1,6 @@
 package dev.winter.seedlod.client;
 
 import dev.winter.seedlod.SeedLod;
-import dev.winter.seedlod.gen.TileGen;
 import java.util.IdentityHashMap;
 import net.minecraft.client.color.block.BlockTintSource;
 import net.minecraft.client.renderer.block.BlockAndTintGetter;
@@ -11,6 +10,7 @@ import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeManager;
+import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
@@ -19,6 +19,7 @@ import org.jspecify.annotations.Nullable;
 
 /** Worker-local view for in-world tint providers. Never query live client chunks from a mesher. */
 final class TerrainTints implements BlockAndTintGetter {
+	private static final int SIDE = SurfaceMesh.SIDE;
 	private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 	private final int minY, height, blend;
 	private final BiomeManager biomes;
@@ -28,25 +29,79 @@ final class TerrainTints implements BlockAndTintGetter {
 	private int lastColor;
 	private Holder<Biome> fallback, localBiome;
 	private ChunkSurface @Nullable [] chunks;
-	private int originX, originZ;
+	private final BiomeBlur blur;
+	private ColumnSlab slab;
+	private BiomeResolver border;
+	private int originX, originZ, sea;
 
 	TerrainTints(int minY, int height, int blend, long seed) {
 		this.minY = minY;
 		this.height = height;
 		this.blend = blend;
+		this.blur = new BiomeBlur(blend);
 		this.biomes = new BiomeManager(this::noiseBiome, BiomeManager.obfuscateSeed(seed));
 	}
 
-	void snapshots(ChunkSurface @Nullable [] chunks, int originX, int originZ) {
+	void begin(ColumnSlab slab, ChunkSurface @Nullable [] chunks, int sea, BiomeResolver border) {
 		this.lastSource = null;
+		this.slab = slab;
+		this.border = border;
 		this.chunks = chunks;
-		this.originX = originX;
-		this.originZ = originZ;
+		this.originX = slab.voxelX << slab.lvl;
+		this.originZ = slab.voxelZ << slab.lvl;
+		this.sea = sea;
+		// Keep at least one neighbour on either side even at the coarsest LOD.
+		blur.reset(Math.ceilDiv(blend, 1 << slab.lvl));
+	}
+
+	void clear() {
+		this.lastSource = null;
+		this.chunks = null;
+		this.slab = null;
+		this.border = null;
+	}
+
+	// Include the neighbouring terrain even when its mesh has not been scheduled.
+	// Outside the slab, estimate surface Y from the nearest edge and sample once per quart.
+	private void fillBiomes() {
+		Biome[] grid = blur.grid;
+		int radius = blur.radius;
+		int step = 1 << slab.lvl, width = SIDE + 2 * radius;
+		for (int z = -radius; z < SIDE + radius; z++) {
+			int bz = originZ + z * step + (step >> 1);
+			for (int x = -radius; x < SIDE + radius; x++) {
+				int bx = originX + x * step + (step >> 1);
+				int at = (z + radius) * width + x + radius;
+				if (x >= 0 && x < SIDE && z >= 0 && z < SIDE) {
+					var biome = slab.biome(z * SIDE + x);
+					var chunk = chunks == null ? null : chunks[(x >> 4) + 4 * (z >> 4)];
+					if (chunk != null) {
+						int y = minY + chunk.height(x, z) - 1;
+						biome = captured(chunk, bx, y, bz, biome);
+					}
+					grid[at] = biome.value();
+				} else if (x > -radius && (bx >> 2) == ((bx - step) >> 2)) {
+					grid[at] = grid[at - 1];
+				} else if (z > -radius && (bz >> 2) == ((bz - step) >> 2)) {
+					grid[at] = grid[at - width];
+				} else {
+					int edge = Math.clamp(x, 0, SIDE - 1) + SIDE * Math.clamp(z, 0, SIDE - 1);
+					int y = (slab.voxelMinY + slab.top(edge) + 1) * step - 1;
+					grid[at] = border.getNoiseBiome(bx >> 2, Math.max(y, sea - 1) >> 2, bz >> 2).value();
+				}
+			}
+		}
+	}
+
+	private Holder<Biome> captured(ChunkSurface chunk, int x, int y, int z, Holder<Biome> generated) {
+		var local = chunk.biome(x >> 2, (y - minY) >> 2, z >> 2);
+		localBiome = local != null ? local : generated;
+		return biomes.getBiome(x, y, z);
 	}
 
 	private Holder<Biome> noiseBiome(int qx, int qy, int qz) {
 		int x = qx - (originX >> 2), z = qz - (originZ >> 2);
-		if (x >= 0 && z >= 0 && x < SurfaceMesh.SIDE / 4 && z < SurfaceMesh.SIDE / 4) {
+		if (x >= 0 && z >= 0 && x < SIDE / 4 && z < SIDE / 4) {
 			var chunk = chunks[(x >> 2) + 4 * (z >> 2)];
 			if (chunk != null) {
 				var biome = chunk.biome(x, qy - (minY >> 2), z);
@@ -86,14 +141,16 @@ final class TerrainTints implements BlockAndTintGetter {
 	@Override public int getBlockTint(BlockPos sample, ColorResolver resolver) {
 		int x = sample.getX(), z = sample.getZ();
 		var biome = fallback;
-		if (chunks != null) {
-			int cx = (pos.getX() - originX) >> 4, cz = (pos.getZ() - originZ) >> 4;
-			var chunk = chunks[cx + 4 * cz];
-			if (chunk != null) {
-				var local = chunk.biome(pos.getX() >> 2, (pos.getY() - minY) >> 2, pos.getZ() >> 2);
-				localBiome = local != null ? local : fallback;
-				var offset = TileGen.tintOffset(x, z, blend, 1);
-				biome = biomes.getBiome(x + offset.x(), sample.getY(), z + offset.z());
+		if (slab != null) {
+			int dx = (x - originX) >> slab.lvl, dz = (z - originZ) >> slab.lvl;
+			if (dx >= 0 && dx < SIDE && dz >= 0 && dz < SIDE) {
+				int index = BiomeBlur.index(resolver);
+				if (blend > 0 && index >= 0) {
+					if (blur.needsBiomes()) fillBiomes();
+					return blur.color(index, resolver, slab, dz * SIDE + dx);
+				}
+				var chunk = chunks == null ? null : chunks[(dx >> 4) + 4 * (dz >> 4)];
+				if (chunk != null) biome = captured(chunk, x, sample.getY(), z, fallback);
 			}
 		}
 		return resolver.getColor(biome.value(), x, z);
