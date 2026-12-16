@@ -33,6 +33,12 @@ The water check requires FFmpeg and a 1920×1080 framebuffer. It checks the firs
 a sudden blue shift across the original chunk boundary. Review the second half of the video for
 moving seams, missing seabed and shoreline flicker too.
 
+For the standalone seabed test, use the same seed 42 world with
+`--route bench/seabed.txt --size 1440x900` and run `python3 bench/check_water.py OUTPUT`.
+It checks the reef from two angles for a sudden brightness change or a missing bottom.
+It also checks that two sand ridges remain visible through the water beyond vanilla's eight chunks.
+Review the approach frames for straight edges while chunks load.
+
 ### Iris shader packs
 
 Set IRIS to the Iris JAR and PACK to the shader ZIP. The runner copies both into the test instance,

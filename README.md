@@ -31,8 +31,11 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
 - The native renderer takes surface snapshots when chunks load and unload. These preserve nearby
   caves and builds in the current session. They expire with distance and are never saved to disk.
   More distant terrain comes from the seed. The renderer skips dynamic block entities, approximates
-  lighting and uses one variant per weighted block model. Without a shader pack, water fades from
-  atlas transparency over the loaded seabed to depth-shaded color in the distance.
+  lighting and uses one variant per weighted block model.
+- LODs 0 and 1 render the seabed before the water. The finest meshes also keep submerged plants,
+  coral and structures from captured chunks. Without a shader pack, the distance through water
+  controls how much of the bottom shows through. The renderer blends from the vanilla seabed
+  over the last two loaded chunks and fades to simpler water before the coarser levels take over.
 - Without a shader pack, the GPU keeps an overscanned color and depth image. Small camera changes
   reproject the image between refreshes. Larger movements trigger a redraw. New chunks appear
   immediately over the horizon without a fog fade. The saved fade setting stays unchanged.
@@ -154,9 +157,10 @@ Also in game: Mod Menu → Seed LOD (needs Cloth Config). The built-in renderer 
 - `enabled`: generate at all.
 - `detail`: 1 keeps the full detail range. Lower values down to 0.1 reduce the reach of finer levels.
 - `finestLevel`: 0 is block detail; 1 or 2 skips the finest level(s) for speed.
-- `biomeBlend`: blocks that grass, leaf and water colours are dithered across biome borders (0-32, default 8, 0 is
-  off). Voxy colours each voxel from one biome, so this is how borders blend instead of stepping. Wider reads
-  smoother from afar and grainier up close. Applies to newly generated terrain; `/seedlod regen` redoes the rest.
+- `biomeBlend` sets the radius for grass, foliage and water colours in blocks (0–32, default 8).
+  The built-in renderer averages nearby biome colours across tile borders. Coarse terrain rounds the
+  radius up to whole voxels. Set it to 0 for hard edges. Voxy and Distant Horizons take one biome
+  per column, so they keep the dithered transition.
 - `structures`: place surface structures in distant terrain (default true). Applies to newly generated terrain;
   `/seedlod regen` redoes the rest.
 - `diskCache`: save terrain the built-in renderer generates from the seed under `seedlod/cache` (default true).

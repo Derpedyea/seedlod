@@ -8,10 +8,9 @@ import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 import java.util.Arrays;
 import net.minecraft.core.Direction;
-import net.minecraft.core.Holder;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
-import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.BiomeResolver;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import org.jspecify.annotations.Nullable;
@@ -23,11 +22,11 @@ import org.jspecify.annotations.Nullable;
 final class SurfaceMesh {
 	static final int SIDE = 2 * Tile.SIZE;
 	static final int CELLS = SIDE * SIDE;
+	static final int LAST_BED_LEVEL = 1;
+	private final int[] waterHeights = new int[CELLS], waterTops = new int[CELLS];
 	private final int[] heights = new int[CELLS];
 	private final int[] tops = new int[CELLS];
 	private final BlockState[] states = new BlockState[CELLS];
-	@SuppressWarnings("unchecked")
-	private final Holder<Biome>[] biomes = new Holder[CELLS];
 	private final TerrainTints tints;
 	private final ChunkSurface[] real = new ChunkSurface[CELLS];
 	private final int[] rock = new int[CELLS];
@@ -67,8 +66,8 @@ final class SurfaceMesh {
 	/** Words are the packed faces and palette in a pooled block, or null for an empty mesh. */
 	record Data(@Nullable ByteBuffer words, int count, int minY, int maxY, int[] ends, FaceBounds bounds) {}
 
-	// Reads only the slab, so a fresh group and a cached one produce the same mesh.
-	Data build(ColumnSlab slab, int floor, int sea, NativeTerrain.Detail detail) {
+	// Border tints use the same seed lookup for fresh and cached slabs.
+	Data build(ColumnSlab slab, int floor, int sea, NativeTerrain.Detail detail, BiomeResolver border) {
 		this.slab = slab;
 		this.originX = slab.voxelX;
 		this.originZ = slab.voxelZ;
@@ -78,17 +77,17 @@ final class SurfaceMesh {
 			if (detail != null && this.step == 1) {
 				try {
 					this.cutoutLeaves = detail.cutoutLeaves();
-					tints.snapshots(detail.chunks(), originX, originZ);
+					tints.begin(slab, detail.chunks(), sea, border);
 					return detailed(floor, detail.chunks());
 				} catch (MeshFull tooManyFaces) {
 					reset();
 				}
 			}
-			tints.snapshots(null, 0, 0);
+			tints.begin(slab, null, sea, border);
 			return surface(floor, sea);
 		} finally {
 			this.slab = null;
-			tints.snapshots(null, 0, 0);
+			tints.clear();
 			Arrays.fill(this.real, null);
 		}
 	}
@@ -112,7 +111,8 @@ final class SurfaceMesh {
 		// TileGen samples water at voxel centers. Its rounded top can be above or below sea level.
 		int seaTop = (Math.floorDiv(sea - 1 - (step >> 1), step) + 1) * step;
 		int highest = 0;
-		boolean crowns = false;
+		boolean crowns = false, waterLayer = false;
+		Arrays.fill(waterHeights, 0);
 		Arrays.fill(this.crownTop, 0);
 		Arrays.fill(this.crownBase, 0);
 		for (int t = 0; t < 4; t++) {
@@ -133,7 +133,6 @@ final class SurfaceMesh {
 				boolean snow = state.is(Blocks.SNOW) && y > 0 && slab.state(dest, y - 1) != null;
 				if (snow) state = slab.state(dest, --y);
 				int top = (slab.voxelMinY + y + 1) * step;
-				this.biomes[dest] = slab.tintBiome(dest);
 				// A tree crown must not stretch down a cliff like a solid green pillar. Preserve
 				// the air gap below leaves in the finer levels, with the ground as a second layer.
 				if (slab.lvl <= 2 && !waterColumn(state)) {
@@ -159,9 +158,27 @@ final class SurfaceMesh {
 				if (water && top == seaTop) top = sea;
 				int h = top - floor;
 				if (h < 1 || h > 4095) throw new IllegalArgumentException("Unsupported column height " + h);
+				highest = Math.max(highest, h);
+				if (water && slab.lvl <= LAST_BED_LEVEL) {
+					// Peel off the surface. The regular terrain pass can now close
+					// submerged cliffs against the neighbouring floor heights.
+					waterLayer = true;
+					waterHeights[dest] = h;
+					waterTops[dest] = sprite(dest, h - step, state, 0) | waterDepth(slab, dest, y) << 20;
+					while (--y >= 0) {
+						state = slab.state(dest, y);
+						if (!emptySurface(state) && !waterColumn(state)) break;
+					}
+					if (y < 0) {
+						heights[dest] = 0;
+						ao.set(dest, 0);
+						continue;
+					}
+					h = (slab.voxelMinY + y + 1) * step - floor;
+					water = false;
+				}
 				this.heights[dest] = h;
 				this.ao.set(dest, water ? 0 : h);
-				highest = Math.max(highest, h);
 				this.states[dest] = state;
 				this.rock[dest] = y;
 				this.tops[dest] = sprite(dest, h - step, snow ? Blocks.SNOW_BLOCK.defaultBlockState() : state, 0);
@@ -173,13 +190,15 @@ final class SurfaceMesh {
 		for (int i = 0; i < CELLS; i++) {
 			int h = this.heights[i];
 			if (h == 0) continue;
-			if (crownTop[i] != 0) crownColor[i] = shaded(crownColor[i], ao.top(i, crownTop[i]));
+			if (crownTop[i] != 0) crownColor[i] = shaded(crownColor[i], ao.top(i, crownTop[i]), 0);
 			if (this.states[i].getFluidState().is(FluidTags.WATER)) continue;
 			int west = i % SIDE > 0 ? heights[i - 1] : h;
 			int east = i % SIDE < SIDE - 1 ? heights[i + 1] : h;
 			int shade = crownTop[i] == 0 ? 0 : 3;
 			int slope = west == east ? 0 : west > east ? 1 : 2;
-			this.tops[i] = shaded(tops[i], ao.top(i, h)) | (shade | slope << 3) << 20;
+			int depth = Math.max(0, waterHeights[i] - h);
+			if (depth > 0) slope = shade = 0;
+			this.tops[i] = shaded(tops[i], ao.top(i, h), depth) | (shade | slope << 3) << 20;
 		}
 		Arrays.fill(this.merged, false);
 		for (int i = 0; i < CELLS; i++) {
@@ -193,13 +212,28 @@ final class SurfaceMesh {
 				crownSide(i, z < SIDE - 1 ? i + SIDE : -1, 4);
 			}
 			if (!this.merged[i]) mergeTop(i, x, z, h, heights, tops, 0);
-			if (step == 1 && crownTop[i] == 0 && states[i] == Blocks.GRASS_BLOCK.defaultBlockState()
+			if (step == 1 && waterHeights[i] == 0 && crownTop[i] == 0 && states[i] == Blocks.GRASS_BLOCK.defaultBlockState()
 					&& plant(i, x, z, h)) highest = Math.max(highest, h + 1);
 			// Border skirts also seal a transition to an adjacent coarser tile. No neighbour remesh.
 			for (int side = 1; side <= 4; side++) {
 				int other = neighbor(i, side);
 				int height = h - (other < 0 ? 0 : this.heights[other]);
 				if (height > 0) wall(i, x, z, side, h, height);
+			}
+		}
+		if (waterLayer) {
+			Arrays.fill(merged, false);
+			for (int i = 0; i < CELLS; i++) {
+				int h = waterHeights[i];
+				if (h == 0) continue;
+				int x = i % SIDE, z = i / SIDE;
+				if (!merged[i]) mergeTop(i, x, z, h, waterHeights, waterTops, 0);
+				for (int side = 1; side <= 4; side++) {
+					int other = neighbor(i, side);
+					if (other < 0) continue; // Never seal a tile boundary with an opaque water wall.
+					int bottom = Math.max(heights[i], Math.max(heights[other], waterHeights[other]));
+					if (bottom < h) wallSegment(i, x, z, side, Blocks.WATER.defaultBlockState(), h, bottom);
+				}
 			}
 		}
 		if (crowns) for (int side = 0; side <= 5; side += 5) {
@@ -248,12 +282,13 @@ final class SurfaceMesh {
 	private void wallSegment(int i, int x, int z, int side, BlockState state, int top, int bottom) {
 		var model = models.get(state);
 		int corners = state.is(Blocks.WATER) ? 0 : ao.wall(neighbor(i, side), side, top, bottom);
+		int depth = Math.max(0, waterHeights[i] - top);
 		int base = material(i, top - step, state, model.surfaces()[side]);
-		emit(x, z, top, side, top - bottom, shaded(base, corners));
+		emit(x, z, top, side, top - bottom, shaded(base, corners, depth));
 		Face overlay = model.overlays()[side];
 		if (overlay != null) {
 			int color = material(i, top - step, state, overlay);
-			emit(x, z, top, side, top - bottom, shaded(color, corners));
+			emit(x, z, top, side, top - bottom, shaded(color, corners, depth));
 		}
 	}
 
@@ -349,16 +384,17 @@ final class SurfaceMesh {
 		return material(i, y, state, this.models.get(state).surfaces()[side]);
 	}
 
-	// Sprite style bits 24..31 are unused by the normal/UV flags of baked models.
-	// A variant costs four words once per distinct sprite, tint and AO pattern.
-	private int shaded(int color, int corners) {
-		if (corners == 0) return color;
-		long key = Long.MIN_VALUE | (long) color << 8 | corners;
+	// Sprites have no baked normal. Use bits 16..19 for underwater skylight
+	// loss on both the tops and walls, leaving the face width intact.
+	private int shaded(int color, int corners, int depth) {
+		if (corners == 0 && depth == 0) return color;
+		int shelter = Math.min(15, depth);
+		long key = Long.MIN_VALUE | (long) color << 12 | shelter << 8 | corners;
 		int id = palette.get(key);
 		if (id >= 0) return id;
 		id = reserve(key, 4);
 		System.arraycopy(entries, color * 2, entries, used, 4);
-		entries[used + 1] |= corners << 24;
+		entries[used + 1] |= corners << 24 | shelter << 16;
 		used += 4;
 		return id;
 	}
@@ -375,7 +411,7 @@ final class SurfaceMesh {
 	private int material(int i, int y, BlockState state, Face face) {
 		// Sample the same voxel center as TileGen, including at negative world coordinates.
 		int half = step >> 1;
-		int rgb = tints.color(face.tint(), state, biomes[i], (originX + i % SIDE) * step + half,
+		int rgb = tints.color(face.tint(), state, slab.biome(i), (originX + i % SIDE) * step + half,
 			tints.getMinY() + y + half, (originZ + i / SIDE) * step + half);
 		long key = (long) face.id() << 24 | rgb;
 		int id = this.palette.get(key);
@@ -457,6 +493,12 @@ final class SurfaceMesh {
 		return state != null && state.isSolidRender() ? 1 : 0;
 	}
 
+	private int waterTop(int i, int y) {
+		int depth = 1;
+		while (depth < 16 && waterColumn(at(i, y - depth))) depth++;
+		return sprite(i, y, Blocks.WATER.defaultBlockState(), 0) | depth << 20;
+	}
+
 	/** Expand actual exposed blocks at one-block resolution, including roofs, fences and air under trees. */
 	private Data detailed(int floor, ChunkSurface[] detail) {
 		ColumnSlab slab = this.slab;
@@ -465,20 +507,16 @@ final class SurfaceMesh {
 			int x = i % SIDE, z = i / SIDE;
 			var real = this.real[i] = detail[(x >> 4) + 4 * (z >> 4)];
 			this.rock[i] = real == null ? slab.rockTop(i) : real.floor;
-			this.biomes[i] = slab.tintBiome(i);
 			this.heights[i] = real == null ? slab.top(i) + 1 : real.height(x, z);
 			highest = Math.max(highest, this.heights[i]);
 		}
-		// The surface and the refracting floor share a rectangle. A different
-		// height, depth or tint must start a new one, even inside the same chunk.
+		// Keep the column depth for the distant colour fallback and direct draws.
 		Arrays.fill(this.merged, false);
 		for (int i = 0; i < CELLS; i++) {
 			int y = this.heights[i] - 1;
 			this.tops[i] = -1;
 			if (!waterColumn(at(i, y))) continue;
-			int depth = 1;
-			while (depth < 16 && waterColumn(at(i, y - depth))) depth++;
-			this.tops[i] = sprite(i, y, Blocks.WATER.defaultBlockState(), 0) | depth << 20;
+			this.tops[i] = waterTop(i, y);
 		}
 		int[] adj = new int[6];
 		for (int i = 0; i < CELLS; i++) {
@@ -492,21 +530,30 @@ final class SurfaceMesh {
 				if (other >= 0) bottom = Math.min(bottom, this.rock[other]);
 			}
 			bottom = Math.max(0, bottom);
+			if (tops[i] >= 0 && !merged[i]) mergeTop(i, x, z, heights[i], heights, tops, 0);
 			for (int y = this.heights[i] - 1; y >= bottom; y--) {
 				BlockState state = at(i, y);
 				if (state == null) continue;
 				int visible = 0;
 				boolean solid = state.isSolidRender();
-				if (this.tops[i] >= 0) {
-					if (!this.merged[i]) mergeTop(i, x, z, y + 1, heights, tops, 0);
-					break;
+				// Keep the actual plant, coral and floor models below the merged
+				// surface. Internal fluid faces would hide them, especially at tile edges.
+				if (waterColumn(state) && y + 1 < heights[i] && at(i, y + 1) == null)
+					emit(x, z, y + 1, 0, 0, waterTop(i, y)); // Below a bridge or canopy.
+				if (state.is(Blocks.WATER) || state.is(Blocks.BUBBLE_COLUMN)) {
+					for (int side = 1; side <= 4; side++) {
+						int other = adj[side];
+						if (other >= 0 && at(other, y) == null)
+							emit(x, z, y + 1, side, 1, sprite(i, y, Blocks.WATER.defaultBlockState(), side));
+					}
+					continue;
 				}
 				for (int side = 0; side < 6; side++) {
 					if (side == 5 && y == 0) continue;
 					BlockState other = at(adj[side], y + TerrainModels.SIDES[side].getStepY());
 					if (other != null) {
 						if (other.isSolidRender()) continue;
-						if (other.getBlock() == state.getBlock() && (state.is(Blocks.WATER) || state.is(Blocks.LAVA))) continue;
+						if (other.getBlock() == state.getBlock() && state.is(Blocks.LAVA)) continue;
 						if (state.is(BlockTags.LEAVES) && other.is(BlockTags.LEAVES)) {
 							if (!cutoutLeaves) continue;
 							visible |= 1 << side;
@@ -533,6 +580,9 @@ final class SurfaceMesh {
 						if (light >= 0) {
 							shelter = 15 - (light >> 4);
 							emission = Math.max(emission, light & 15);
+						} else if (tops[sample] >= 0) {
+							// Match the one level of skylight lost per water block in captured chunks.
+							shelter = Math.clamp(heights[sample] - sy, 0, 15);
 						} else if (solid || state.is(BlockTags.LEAVES)) {
 							// Unvisited terrain has no propagated light. Estimate shelter from above.
 							int cover = heights[sample] - y - 1;

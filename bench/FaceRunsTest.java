@@ -171,6 +171,20 @@ public final class FaceRunsTest {
 		if (!node.insideHandoff(32, 32, 64, 160)) throw new AssertionError("near node should be culled");
 		if (node.insideHandoff(32, 32, 455, 160)) throw new AssertionError("missing terrain below player");
 		if (node.insideHandoff(160, 0, 64, 160)) throw new AssertionError("straddling node should be kept");
+
+		// A missing floor affects all four shared corners even across mask wrap.
+		int size = HandoffMask.SIZE;
+		byte[] cells = new byte[size * size];
+		Arrays.fill(cells, HandoffMask.BUILT);
+		if (HandoffMask.bedVisibility(cells, 0, 0) != 255) throw new AssertionError("covered seabed");
+		for (byte state : new byte[]{0, HandoffMask.WATER}) {
+			cells[cells.length - 1] = state;
+			for (int z = -3; z <= 2; z++) for (int x = -3; x <= 2; x++) {
+				int distance = Math.max(Math.max(x, -1 - x), Math.max(z, -1 - z));
+				int expected = distance == 0 ? 0 : distance == 1 ? 128 : 255;
+				if (HandoffMask.bedVisibility(cells, x, z) != expected) throw new AssertionError("seabed corner " + x + "," + z);
+			}
+		}
 	}
 
 	private static void checkRanges() {
@@ -190,20 +204,22 @@ public final class FaceRunsTest {
 		int[] ranges = new int[ends.length * 2], expected = new int[ranges.length];
 		FrustumIntersection view = new FrustumIntersection(new Matrix4f());
 		for (float x = -1100; x < 100; x += 37) {
-			int n = bounds.select(ranges, view, x, -16, 0, false);
-			if (n != heap.select(expected, view, x, -16, 0, false) || !Arrays.equals(ranges, 0, n, expected, 0, n))
+			int n = bounds.select(ranges, view, x, -16, 0, FaceBounds.Layer.ALL);
+			if (n != heap.select(expected, view, x, -16, 0, FaceBounds.Layer.ALL) || !Arrays.equals(ranges, 0, n, expected, 0, n))
 				throw new AssertionError("direct bounds differ at " + x);
 		}
 		// The right edge extends 1024 blocks from its origin.
-		int used = bounds.select(ranges, view, -1023, 0, 0, false);
+		int used = bounds.select(ranges, view, -1023, 0, 0, FaceBounds.Layer.ALL);
 		if (used != 4 || ranges[0] != 0 || ranges[1] != 1 || ranges[2] != 2 || ranges[3] != 3)
 			throw new AssertionError("missing floor or incorrect culled gap");
-		used = bounds.select(ranges, view, -1023, -16, 0, true);
+		used = bounds.select(ranges, view, -1023, -16, 0, FaceBounds.Layer.SURFACE);
 		if (used != 2 || ranges[0] != 2 || ranges[1] != 3) throw new AssertionError("water suffix");
-		if (bounds.select(ranges, view, 50, 0, 0, false) != 0) throw new AssertionError("empty view");
+		if (bounds.select(ranges, view, 50, 0, 0, FaceBounds.Layer.ALL) != 0) throw new AssertionError("empty view");
 		view.set(new Matrix4f().scaling(0.0001f));
-		used = bounds.select(ranges, view, 0, 0, 0, false);
+		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.ALL);
 		if (used != 2 || ranges[0] != 0 || ranges[1] != 3) throw new AssertionError("adjacent ranges");
+		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.OPAQUE);
+		if (used != 2 || ranges[0] != 0 || ranges[1] != 2) throw new AssertionError("water in opaque pass");
 	}
 
 	// Random traffic against a reference bitmap. Ranges stay aligned, disjoint and inside

@@ -112,8 +112,7 @@ final class HorizonCache implements AutoCloseable {
 			// a private target while the previous complete image still supplies this frame.
 			if (now - this.lastDraw < 44_000_000L && this.position.distanceToSqr(camera.pos) < limit * 0.42)
 				return Part.REUSE;
-			if (this.staging == null) this.staging = new TextureTarget("Seed LOD staging", w, h,
-				main.getColorTexture().getFormat(), main.getDepthTexture().getFormat());
+			ensureStaging();
 			this.pendingTime = now;
 			this.pendingVersion = version;
 			this.pendingPosition = camera.pos;
@@ -146,6 +145,20 @@ final class HorizonCache implements AutoCloseable {
 			if (Math.abs(corner.x) > corner.w * 1.025f || Math.abs(corner.y) > corner.w * 1.025f) return false;
 		}
 		return true;
+	}
+
+	private void ensureStaging() {
+		if (staging == null) staging = new TextureTarget("Seed LOD staging", target.width, target.height,
+			target.getColorTexture().getFormat(), target.getDepthTexture().getFormat());
+	}
+
+	// After ALL or the SECOND swap, staging is free until the next refresh.
+	// Freeze both attachments so the surface can sample them while writing to target.
+	TextureTarget snapshotOpaque() {
+		ensureStaging();
+		staging.copyColorFrom(target);
+		staging.copyDepthFrom(target);
+		return staging;
 	}
 
 	boolean pending() { return this.pendingPosition != null; }

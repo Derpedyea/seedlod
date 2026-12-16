@@ -218,7 +218,9 @@ final class IrisLodProgram implements AutoCloseable {
 					used = 2;
 				} else {
 					if (water && node.ends[0] == node.count) continue;
-					used = node.bounds.select(ranges, planes, x, y, z, water);
+					var layer = water ? FaceBounds.Layer.SURFACE : node.key.level() <= SurfaceMesh.LAST_BED_LEVEL
+						? FaceBounds.Layer.OPAQUE : FaceBounds.Layer.ALL;
+					used = node.bounds.select(ranges, planes, x, y, z, layer);
 					if (used == 0) continue;
 				}
 				uniforms.set3f("modelOffset", x, y, z);

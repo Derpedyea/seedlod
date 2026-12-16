@@ -59,13 +59,15 @@ final class FaceBounds {
 		}
 	}
 
-	// Return half-open draw ranges in the original mesh order. The opaque pass
-	// also needs water rectangles for the refracting floor.
-	int select(int[] ranges, FrustumIntersection planes, float x, float y, float z, boolean water) {
-		int from = water ? WATER * GROUPS : 0;
-		int first = water ? ends[from - 1] : 0;
+	enum Layer { ALL, OPAQUE, SURFACE }
+
+	// Half-open draw ranges. Only distant meshes need the synthetic refracting floor.
+	int select(int[] ranges, FrustumIntersection planes, float x, float y, float z, Layer layer) {
+		int from = layer == Layer.SURFACE ? WATER * GROUPS : 0;
+		int limit = layer == Layer.OPAQUE ? WATER * GROUPS : ends.length;
+		int first = from == 0 ? 0 : ends[from - 1];
 		int used = 0;
-		for (int i = from; i < ends.length; i++) {
+		for (int i = from; i < limit; i++) {
 			int end = ends[i];
 			if (first == end) continue;
 			if (visible(i, planes, x, y, z)) {

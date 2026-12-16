@@ -47,6 +47,7 @@ void _vert_init() {
         sky -= float(extra & 15u);
         p += unitPos;
     } else {
+        sky -= float((style.y >> 16u) & 15u);
         int c = corner ^ (corner >> 1);
         vec2 uv = vec2(c & 1, c >> 1);
         if (side == 0u || side == 1u || side == 4u) uv.x = 1.0 - uv.x;

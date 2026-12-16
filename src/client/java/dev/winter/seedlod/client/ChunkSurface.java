@@ -19,14 +19,16 @@ final class ChunkSurface {
 	final int floor;
 
 	ChunkSurface(LevelChunk chunk) {
-		int low = chunk.getHeight(), high = 0;
+		int low = chunk.getHeight(), high = 0, bed = low;
 		for (int i = 0; i < 256; i++) {
 			int top = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, i & 15, i >> 4) - chunk.getMinY() + 1;
 			this.heights[i] = top;
 			low = Math.min(low, top);
+			bed = Math.min(bed, chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, i & 15, i >> 4) - chunk.getMinY());
 			high = Math.max(high, top);
 		}
-		this.floor = Math.max(0, low - 24);
+		// Include the first solid block in deep oceans, but bound captures over ravines.
+		this.floor = Math.max(0, Math.max(low - 48, Math.min(low - 24, bed)));
 		this.sections = new LevelChunkSection[(high + 15) >> 4];
 		// Include the sky cell just above the highest face, even across a section boundary.
 		var engine = chunk.getLevel().getLightEngine();

@@ -1,4 +1,4 @@
-"""Check the straight water seam in the opening shoreline frame of motion.txt."""
+"""Check water transitions on the motion and seabed routes."""
 import argparse
 from pathlib import Path
 import statistics
@@ -31,9 +31,48 @@ def check_shader_edge(run, shot):
         raise ValueError('Visible shader water edge')
 
 
+def check_seabed(run):
+    # Seed 42, eight chunks. The centre strip crosses the old cutoff in
+    # both views. Include the fade so moving the hard edge inward also fails.
+    for view, top, height in [('settled', 412, 180), ('above', 30, 240)]:
+        shot = run / 'screenshots' / (view + '.png')
+        with shot.open('rb') as image:
+            if image.read(24)[16:] != struct.pack('>II', 1440, 900):
+                raise ValueError('Expected a 1440x900 screenshot')
+        raw = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(shot),
+                                       '-vf', f'crop=220:{height}:610:{top}', '-pix_fmt', 'gray',
+                                       '-f', 'rawvideo', '-'])
+        rows = [statistics.fmean(raw[i:i+220]) for i in range(0, len(raw), 220)]
+        if len(rows) != height or statistics.fmean(rows[-24:]) - statistics.fmean(rows[:24]) < 10:
+            raise ValueError(f'{view}: expected visible reef below open water')
+        # At this pitch animated water has a 3-4 pixel ripple period.
+        # Compare narrow strips on either side, retaining a true step.
+        strips = [statistics.fmean(rows[i:i+5]) for i in range(len(rows) - 4)]
+        step = max(abs(a - b) for a, b in zip(strips, strips[6:]))
+        print(f'{view} maximum six-pixel luma change {step:.1f}/255')
+        if step > 10:
+            raise ValueError(f'{view}: visible seabed seam')
+
+    # The sand ridges and trough here are both beyond the eight-chunk handoff.
+    # An opaque water surface can pass the edge checks but hides both ridges.
+    raw = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(run / 'screenshots/settled.png'),
+                                   '-vf', 'crop=160:18:560:390', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+
+    def patch(x):
+        return statistics.fmean(raw[y * 160 + i] for i in range(x, x + 32) for y in range(18))
+
+    contrast = min(patch(0), patch(128)) - patch(64)
+    print(f'LOD seabed ridge contrast {contrast:.1f}/255')
+    if contrast < 7:
+        raise ValueError('Expected visible sand ridges beyond vanilla water')
+
+
 def check(run, complementary=False):
-    if (run / 'route.txt').read_text() != Path(__file__).with_name('motion.txt').read_text():
-        raise ValueError('Expected the motion.txt route')
+    route = (run / 'route.txt').read_text()
+    if not complementary and route == Path(__file__).with_name('seabed.txt').read_text():
+        return check_seabed(run)
+    if route != Path(__file__).with_name('motion.txt').read_text():
+        raise ValueError('Expected the motion.txt or standalone seabed.txt route')
     shot = run / 'screenshots' / 'capture10080.png'
     with shot.open('rb') as image:
         if image.read(24)[16:] != struct.pack('>II', 1920, 1080):

@@ -26,7 +26,7 @@ public final class SeedLodConfig {
 	public double detail = 1.0;
 	/** Finest level generated: 0 is one block per voxel. */
 	public int finestLevel = 0;
-	/** Blocks grass, leaf and water colours are dithered across biome borders; 0 keeps hard edges. */
+	/** Blend radius for grass, foliage and water in blocks. Zero keeps hard edges. */
 	public int biomeBlend = TileGen.DEFAULT_BIOME_BLEND;
 	/** Whether to place surface structures (villages, mansions, pyramids, monuments, end cities, etc.) in LODs. */
 	public boolean structures = true;

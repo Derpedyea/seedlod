@@ -66,6 +66,7 @@ void main() {
     } else {
         vec2 uv = corners[corner ^ (corner >> 1)];
         if (side == 0u || side == 1u || side == 4u) uv.x = 1.0 - uv.x;
+        skyLight -= (style.y >> 16u) & 15u;
         float occlusionFactor = 1.0;
         // Read the local UV corner before extending a merged wall or top.
         if (smoothLight) {
@@ -76,6 +77,10 @@ void main() {
         if (side == 0u || side == 5u) {
             if (side == 5u) shading = 0.5;
             p.xz += uv * (vec2(face.y & 63u, (face.y >> 6u) & 63u) + 1.0);
+#ifdef NEAR_WATER
+            // Cover subpixel cracks where long water rectangles meet short ones.
+            p.xz += (uv - 0.5) * (0.006 / stepSize);
+#endif
             tileUv = p.xz * stepSize;
         } else {
             uv.x *= 1.0 + float(face.x >> 27u);

@@ -14,8 +14,44 @@ layout(location = 0) out vec4 fragColor;
 uniform sampler2D Atlas;
 uniform sampler2D Handoff;
 
+#ifdef NEAR_WATER
+uniform sampler2D OpaqueColor;
+uniform sampler2D OpaqueDepth;
+
+vec3 throughWater(vec3 fallback, vec3 water, float alpha, float dist, float distanceXZ) {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    float bottom = texelFetch(OpaqueDepth, pixel, 0).r;
+    if (bottom <= 0.0 || bottom >= gl_FragCoord.z) return fallback;
+    // Both passes store reverse Z = 0.025 / clip.w. The ratio measures the
+    // path along this ray, including oblique views and submerged objects.
+    float thickness = dist * (gl_FragCoord.z / bottom - 1.0);
+    vec3 bed = texelFetch(OpaqueColor, pixel, 0).rgb;
+    vec3 transmission = exp2(-thickness * vec3(0.080, 0.045, 0.030));
+    float end = TextureMat[3].w;
+    float range = 1.0 - smoothstep(0.5 * end, end, distanceXZ);
+    return mix(fallback, mix(bed, water, alpha), transmission * range);
+}
+#endif
+
 #ifdef PACK_SKY
 uniform sampler2D Sky;
+#endif
+
+#ifndef PACK_SKY
+// A ray through a loaded surface can reach the bottom in another chunk.
+// Use a common depth so individual steps in the seabed cannot imprint
+// block edges on the fade. Limit the lookahead at grazing angles.
+float bedVisibility(float distanceXZ, float edge) {
+    float band = min(32.0, edge * 0.5);
+    float reach = min(12.0 / max(-relativePosition.y, 1.0), min(32.0, edge * 0.25) / max(distanceXZ, 1.0));
+    float bedDistance = distanceXZ * (1.0 + reach);
+    if (bedDistance >= edge) return 0.0;
+    vec2 bed = handoffXZ + relativePosition.xz * reach;
+    // Green is centred on chunk corners and interpolates across mask wrap.
+    vec2 uv = (bed / 16.0 + 0.5) / vec2(textureSize(Handoff, 0));
+    float loaded = smoothstep(0.0, 1.0, textureLod(Handoff, uv, 0.0).g);
+    return loaded * (1.0 - smoothstep(edge - band, edge, bedDistance));
+}
 #endif
 
 void main() {
@@ -42,14 +78,28 @@ void main() {
     // The boundary follows the real chunks instead of a fixed circle. Unbuilt columns keep the
     // distant mesh instead of exposing the sky. Past the mask range it wraps, so stop sampling.
     float dist = length(relativePosition);
-    // 1 means every visible section is built, 0.5 only the water surface. Under a built
-    // surface the distant water becomes an opaque stand-in for the missing seabed.
     float built = distanceXZ < edge + 8.0 ? texelFetch(Handoff, ivec2(floor(handoffXZ / 16.0)) & 127, 0).r : 0.0;
-    if (built > 0.75 || distanceXZ > radius) discard;
-    bool bedOnly = built > 0.25 && material >= 16;
+    if (distanceXZ > radius) discard;
+    // Cached water takes over the surface during the fade. Direct draws
+    // and pack composites retain their opaque fallback below vanilla water.
+    bool blendWater = false;
+#ifndef PACK_SKY
+    blendWater = material > 16 && (int(TextureMat[3].z) & 1) != 0 && relativePosition.y < 0.0;
+    float fade = 0.0;
+    if (blendWater) {
+        fade = (1.0 - bedVisibility(distanceXZ, edge)) * smoothstep(8.0, 24.0, dist);
+        if (built > 0.75 && fade == 0.0) discard;
+    }
+#endif
+    // Keep the opaque samples under the vanilla transition for the second
+    // pass. Zero alpha prevents these hidden samples from resolving alone.
+    int flags = int(TextureMat[3].z);
+    bool hidden = built > 0.75 && !blendWater;
+    if (hidden && (material >= 16 || (flags & 1) == 0 || ((flags >> 4) & 7) > 1)) discard;
+    bool bedOnly = built > 0.25 && !blendWater;
     if (material < 16 && material != 2 && texel.a < 0.5) discard;
     vec3 color = texel.rgb * surface;
-    float coverage = 1.0;
+    float coverage = hidden ? 0.0 : 1.0;
     if (material >= 16) {
         float depth = float(max(material - 16, 1));
         vec3 water = color;
@@ -62,10 +112,12 @@ void main() {
         color = mix(color, ColorModulator.rgb, offshore * 0.24 * pow(1.0 - abs(relativePosition.y) / dist, 4.0));
         if (bedOnly) color = water * vec3(0.28, 0.3, 0.34);
 #ifndef PACK_SKY
-        else if (material > 16 && (int(TextureMat[3].z) & 1) != 0) {
-            // Match translucent vanilla water across unbuilt columns and the vanilla edge,
-            // then turn opaque further out.
-            float fade = smoothstep(edge, edge + min(96.0, edge * 0.5), distanceXZ);
+        else if (blendWater) {
+#ifdef NEAR_WATER
+            color = throughWater(color, water, texel.a, dist, distanceXZ);
+#endif
+            // Crossfade the vanilla floor into the LOD result. Premultiply both
+            // contributions so the resolve applies the water opacity once.
             float opacity = mix(texel.a, 1.0, fade);
             color = mix(water * texel.a, color, fade) / max(opacity, 0.001);
             // Alpha 1 identifies ordinary terrain. Water stores half its desired opacity.

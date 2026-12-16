@@ -1,5 +1,6 @@
 package dev.winter.seedlod.client;
 
+import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.commands.RenderPass;
@@ -44,12 +45,13 @@ import org.jspecify.annotations.Nullable;
 public final class NativeRenderer {
 	private static final boolean IRIS = FabricLoader.getInstance().isModLoaded("iris");
 	private static final Identifier SHADER = Identifier.fromNamespaceAndPath("seedlod", "core/distant");
-	private static final RenderPipeline TERRAIN = pipeline(false);
-	private static final RenderPipeline PACK = IRIS ? pipeline(true) : TERRAIN;
+	private static final RenderPipeline TERRAIN = pipeline(false, false);
+	private static final RenderPipeline WATER = pipeline(false, true);
+	private static final RenderPipeline PACK = IRIS ? pipeline(true, false) : TERRAIN;
 	private static @Nullable GpuTexture background;
 	private static @Nullable GpuTextureView backgroundView;
 
-	private static RenderPipeline pipeline(boolean pack) {
+	private static RenderPipeline pipeline(boolean pack, boolean water) {
 		var layout = BindGroupLayout.builder()
 			.withUniform("Projection", UniformType.UNIFORM_BUFFER)
 			.withUniform("DynamicTransforms", UniformType.UNIFORM_BUFFER)
@@ -58,13 +60,18 @@ public final class NativeRenderer {
 			.withUniform("Handoff", UniformType.COMBINED_IMAGE_SAMPLER)
 			.withUniform("Faces", UniformType.TEXEL_BUFFER, GpuFormat.RG32_UINT);
 		var builder = RenderPipeline.builder()
-			.withLocation(Identifier.fromNamespaceAndPath("seedlod", pack ? "pipeline/distant_pack" : "pipeline/distant"))
+			.withLocation(Identifier.fromNamespaceAndPath("seedlod", pack ? "pipeline/distant_pack" : water ? "pipeline/water" : "pipeline/distant"))
 			.withVertexShader(SHADER).withFragmentShader(SHADER)
 			.withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(true)
 			.withDepthStencilState(DepthStencilState.DEFAULT).withColorTargetState(ColorTargetState.DEFAULT);
 		if (pack) {
 			layout.withUniform("Sky", UniformType.COMBINED_IMAGE_SAMPLER);
 			builder.withShaderDefine("PACK_SKY");
+		}
+		if (water) {
+			layout.withUniform("OpaqueColor", UniformType.COMBINED_IMAGE_SAMPLER)
+				.withUniform("OpaqueDepth", UniformType.COMBINED_IMAGE_SAMPLER);
+			builder.withShaderDefine("NEAR_WATER");
 		}
 		return RenderPipelines.register(builder.withBindGroupLayout(layout.build()).build());
 	}
@@ -77,6 +84,7 @@ public final class NativeRenderer {
 	}
 
 	private static final List<NativeTerrain.Node> visible = new ArrayList<>();
+	private static final List<NativeTerrain.Node> waterNodes = new ArrayList<>();
 	private static final FrustumIntersection frustum = new FrustumIntersection();
 	private static @Nullable ClientLevel active;
 	static @Nullable NativeTerrain terrain;
@@ -140,6 +148,7 @@ public final class NativeRenderer {
 		horizon.renders = horizon.hits = 0;
 		mask.close();
 		visible.clear();
+		waterNodes.clear();
 		submittedNodes.clear();
 		active = null;
 		terrain = null;
@@ -216,10 +225,20 @@ public final class NativeRenderer {
 		if (part != Part.REUSE) {
 			var target = horizon.target(part);
 			boolean resume = part == Part.SECOND;
+			Matrix4f pose = resume ? horizon.pendingView() : view;
+			waterNodes.clear();
 			try (var pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Seed LOD cache",
 					target.getColorTextureView(), resume ? Optional.empty() : Optional.of(new Vector4f()),
 					target.getDepthTextureView(), resume ? OptionalDouble.empty() : OptionalDouble.of(0.0))) {
-				draw(state, pass, sampler, resume ? horizon.pendingView() : view, false, part);
+				draw(state, pass, sampler, pose, false, part, null);
+			}
+			// Even on a split refresh, finish the entire opaque scene before sampling it.
+			if (part != Part.FIRST && !waterNodes.isEmpty()) {
+				var opaque = horizon.snapshotOpaque();
+				try (var pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Seed LOD water",
+						target.getColorTextureView(), Optional.empty(), target.getDepthTextureView(), OptionalDouble.empty())) {
+					draw(state, pass, sampler, pose, false, part, opaque);
+				}
 			}
 		}
 		horizon.prepared = true;
@@ -229,7 +248,7 @@ public final class NativeRenderer {
 		if (terrain == null || shaderPack()) return;
 		if (background != null) releaseBackground();
 		if (horizon.prepared) horizon.resolve(pass);
-		else draw(state, pass, sampler, RenderSystem.getModelViewMatrixCopy(), false, null);
+		else draw(state, pass, sampler, RenderSystem.getModelViewMatrixCopy(), false, null, null);
 	}
 
 	/** Iris replaces opaque programs and skips custom geometry. Composite against the retained
@@ -254,7 +273,7 @@ public final class NativeRenderer {
 		encoder.copyTextureToTexture(color, background, 0, 0, 0, 0, 0, target.width, target.height);
 		try (var pass = encoder.createRenderPass(() -> "Seed LOD horizon",
 				target.getColorTextureView(), Optional.empty(), target.getDepthTextureView(), OptionalDouble.empty())) {
-			draw(state, pass, sampler, state.cameraRenderState.viewRotationMatrix, true, null);
+			draw(state, pass, sampler, state.cameraRenderState.viewRotationMatrix, true, null, null);
 		}
 	}
 
@@ -262,7 +281,9 @@ public final class NativeRenderer {
 		return x * x + z * z;
 	}
 
-	private static void draw(LevelRenderState state, RenderPass pass, GpuSampler sampler, Matrix4f view, boolean pack, @Nullable Part part) {
+	private static void draw(LevelRenderState state, RenderPass pass, GpuSampler sampler, Matrix4f view,
+			boolean pack, @Nullable Part part, @Nullable TextureTarget opaque) {
+		boolean water = opaque != null;
 		boolean cached = part != null;
 		NativeTerrain world = terrain;
 		Minecraft mc = Minecraft.getInstance();
@@ -273,7 +294,7 @@ public final class NativeRenderer {
 		int near = handoffDistance(mc), edge = vanillaDistance(mc);
 		// Callers hold a render pass open. Uploads happen in prepare() and afterWorld().
 		if (!cached) world.update(pos, near, visible, true);
-		draws = quads = 0;
+		if (!water) draws = quads = 0;
 		if (visible.isEmpty() || (camera.fogType != FogType.ATMOSPHERIC && camera.fogType != FogType.NONE)) return;
 		var device = RenderSystem.getDevice();
 		boolean zeroToOne = device.getDeviceInfo().isZZeroToOne();
@@ -286,7 +307,8 @@ public final class NativeRenderer {
 		float daylight = Math.clamp(1.0f - sky.starBrightness * 1.7f, 0.18f, 1);
 		Vector4f light = new Vector4f(fog.color.x, fog.color.y, fog.color.z, daylight);
 		// Vanilla rotates the sun from east to west. Fade direct light in rain and at night.
-		float eastLight = -(float) Math.sin(sky.sunAngle) * sky.rainBrightness * daylight;
+		// Horizontal water has no east-facing component. Reuse its slot for the fade range.
+		float eastLight = water ? world.bedRange() : -(float) Math.sin(sky.sunAngle) * sky.rainBrightness * daylight;
 		// Per-draw parameters share the dynamic uniform ring with vanilla, including the section origin.
 		if (transforms.length < visible.size()) transforms = new DynamicGpuData.Transform[visible.size() * 2];
 		for (int level = 0; level < levels.length; level++) {
@@ -301,8 +323,9 @@ public final class NativeRenderer {
 		// The handoff mask wraps every 128 chunks. Small integers stay exact in a float.
 		int wrap = HandoffMask.SIZE * 16 - 1;
 		int maxFaces = 0;
-		for (int i = 0; i < visible.size(); i++) {
-			var node = visible.get(i);
+		var candidates = water ? waterNodes : visible;
+		for (int i = 0; i < candidates.size(); i++) {
+			var node = candidates.get(i);
 			var key = node.key;
 			float x = (float) (key.blockX() - pos.x), z = (float) (key.blockZ() - pos.z);
 			float y = (float) (node.minY - pos.y);
@@ -310,43 +333,60 @@ public final class NativeRenderer {
 			if (!frustum.testAab(x, y, z, x + size, (float) (node.maxY - pos.y), z + size)) continue;
 			float half = size * 0.5f;
 			float dx = Math.abs(x + half), dz = Math.abs(z + half);
-			// Unbuilt vanilla columns keep their distant terrain until the real mesh arrives.
-			if (node.insideHandoff(dx + half, dz + half, pos.y, edge) && mask.covers(key)) continue;
-			if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
-			int used = node.bounds.select(ranges, frustum, x, y, z, false);
-			node.submitted = FaceBounds.skips(ranges, used, skip);
+			boolean layered = cached && key.level() <= SurfaceMesh.LAST_BED_LEVEL;
+			if (water) {
+				// A single contiguous suffix. Never bridge a culled gap into opaque faces.
+				java.util.Arrays.fill(skip, 0);
+				skip[1] = node.ends[0];
+				node.submitted = node.count - node.ends[0];
+			} else {
+				boolean covered = node.insideHandoff(dx + half, dz + half, pos.y, edge) && mask.covers(key);
+				if (covered && (!cached || node.ends[0] == node.count)) continue;
+				if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
+				if (layered && node.ends[0] < node.count && part != Part.FIRST
+						&& node.bounds.select(ranges, frustum, x, y, z, FaceBounds.Layer.SURFACE) > 0) waterNodes.add(node);
+				var layer = layered ? FaceBounds.Layer.OPAQUE : covered ? FaceBounds.Layer.SURFACE : FaceBounds.Layer.ALL;
+				int used = node.bounds.select(ranges, frustum, x, y, z, layer);
+				node.submitted = FaceBounds.skips(ranges, used, skip);
+			}
 			if (node.submitted == 0) continue;
 			// Flag bits 0-3, level bits 4-6, then this mesh's arena offset. Under 2^24, so exact as a float.
 			Matrix4f selected = new Matrix4f(levels[key.level()]).m00(key.blockX() & wrap).m03(key.blockZ() & wrap)
 				.m20(skip[0]).m21(skip[1]).m22(skip[2]).m23(skip[3]).m30(skip[4]).m31(skip[5])
 				.m32(flags | key.level() << 4 | node.faces.unit() << 7);
-			transforms[draws] = new DynamicGpuData.Transform(view, light, new Vector3f(x, y, z), selected);
+			transforms[submittedNodes.size()] = new DynamicGpuData.Transform(view, light, new Vector3f(x, y, z), selected);
 			submittedNodes.add(node);
 			draws++;
 			quads += node.submitted;
 			maxFaces = Math.max(maxFaces, node.submitted);
 		}
-		if (draws == 0) return;
-		var uniforms = RenderSystem.getDynamicUniforms().writeTransforms(java.util.Arrays.copyOf(transforms, draws));
+		int size = submittedNodes.size();
+		if (size == 0) return;
+		var uniforms = RenderSystem.getDynamicUniforms().writeTransforms(java.util.Arrays.copyOf(transforms, size));
 		var indices = RenderSystem.getSequentialBuffer(PrimitiveTopology.QUADS);
 		var indexBuffer = indices.getBuffer(maxFaces * 6);
-		pass.setPipeline(RenderSystem.getCompiledPipeline(pack ? PACK : TERRAIN));
+		pass.setPipeline(RenderSystem.getCompiledPipeline(pack ? PACK : water ? WATER : TERRAIN));
 		pass.setIndexBuffer(indexBuffer, indices.type());
 		if (pack) pass.setUniform("Sky", backgroundView, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+		if (water) {
+			var nearest = RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST);
+			pass.setUniform("OpaqueColor", opaque.getColorTextureView(), nearest);
+			pass.setUniform("OpaqueDepth", opaque.getDepthTextureView(), nearest);
+		}
 		var atlas = world.models.atlas();
 		pass.setUniform("Lightmap", mc.gameRenderer.levelLightmap(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR));
 		pass.setUniform("Atlas", atlas.getTextureView(), sampler != null ? sampler
 			: RenderSystem.getSamplerCache().getClampToEdge(FilterMode.LINEAR, true));
 		pass.setUniform("Projection", RenderSystem.getProjectionMatrixBuffer());
-		pass.setUniform("Handoff", mask.view(), RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST));
+		pass.setUniform("Handoff", mask.view(), RenderSystem.getSamplerCache().getRepeat(FilterMode.LINEAR));
 		int balance = 0;
 		MeshArena.Heap bound = null;
-		for (int i = 0; i < draws; i++) {
+		for (int i = 0; i < size; i++) {
 			var node = submittedNodes.get(i);
 			// Partition by actual face count. Both passes see the same pose and scene version.
 			boolean first = balance <= 0;
 			balance += first ? node.submitted : -node.submitted;
-			if (part == Part.FIRST && !first || part == Part.SECOND && first) continue;
+			if (!water && (part == Part.FIRST && !first || part == Part.SECOND && first)) continue;
 			pass.setUniform("DynamicTransforms", uniforms[i]);
 			// Nearby meshes often share a heap. Rebind only when the arena buffer changes.
 			if (node.faces.heap != bound) {

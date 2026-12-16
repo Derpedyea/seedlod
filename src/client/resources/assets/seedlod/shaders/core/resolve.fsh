@@ -23,7 +23,7 @@ void main() {
     if (fragColor.a == 0.0 || fragColor.a >= 0.5) discard;
     fragColor = vec4(fragColor.rgb * vec3(0.28, 0.3, 0.34), 1.0);
 #else
-    if (d == 0.0) discard;
+    if (d == 0.0 || fragColor.a == 0.0) discard;
     float depth = d * ray.w / (1.0 - ColorModulator.w * (d / 0.025));
     if (fragColor.a < 0.75) {
         // Preserve the terrain depth convention in the cache. Only the final composite
