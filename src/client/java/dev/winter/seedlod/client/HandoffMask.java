@@ -49,6 +49,7 @@ final class HandoffMask implements AutoCloseable {
 		var level = mc.level;
 		if (level != null) {
 			int cx = (int) Math.floor(camera.x) >> 4, cz = (int) Math.floor(camera.z) >> 4;
+			boolean underground = underground(level, camera);
 			// The shader samples the mask up to range + 8 blocks. Cover every column it can reach.
 			int reach = Math.min(SIZE / 2 - 1, (range >> 4) + 2);
 			double limit = (range + 24.0) * (range + 24.0);
@@ -57,7 +58,7 @@ final class HandoffMask implements AutoCloseable {
 					int x = cx + dx, z = cz + dz;
 					double ox = (x << 4) + 8 - camera.x, oz = (z << 4) + 8 - camera.z;
 					if (ox * ox + oz * oz > limit) continue;
-					byte state = state(mc, level, x, z);
+					byte state = underground ? band(level, x, z) == Integer.MIN_VALUE ? 0 : BUILT : state(mc, level, x, z);
 					this.cells[(x & SIZE - 1) + SIZE * (z & SIZE - 1)] = state;
 					if (state == BUILT) this.readyColumns++;
 				}
@@ -68,6 +69,16 @@ final class HandoffMask implements AutoCloseable {
 			this.dirty = true;
 			this.version++;
 		}
+	}
+
+	/** Below the terrain, vanilla culls the sections it cannot see and never builds them, so the
+	 * surface band of most columns stays unbuilt. Yield to every loaded column instead: otherwise
+	 * distant terrain draws its walls straight through the caves around the camera. */
+	private static boolean underground(ClientLevel level, Vec3 camera) {
+		int x = (int) Math.floor(camera.x), z = (int) Math.floor(camera.z);
+		LevelChunk chunk = level.getChunkSource().getChunkNow(x >> 4, z >> 4);
+		if (chunk == null || chunk.isEmpty()) return false;
+		return camera.y < chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x & 15, z & 15);
 	}
 
 	private byte state(Minecraft mc, ClientLevel level, int x, int z) {
