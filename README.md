@@ -227,6 +227,14 @@ For quality checks use `-Dseedlod.compareFast=true` in place of `-Dseedlod.group
 full CPU and selected mode on one worker without structures, compares biomes and visible heights, and
 checks that every renderer run reproduces the original voxel states and light.
 
+### Checking structures
+
+Start a dev server with `-Dseedlod.debug=true -Dseedlod.compareStructures=true`. Run
+`/execute positioned 0 64 0 run seedlodbench run 0 40 1`, where 40 is the radius in chunks. Use a fresh
+world. The test compares the baked heights with vanilla. It also checks which structures start, and their
+pieces, against vanilla. Then it generates those chunks fully and compares the block states of up to
+`-Dseedlod.compareBlocks` structures (24 by default) with the baked ones.
+
 ## License
 
 [MIT](LICENSE). Voxy and Sodium are all rights reserved and aren't included; the build only compiles against

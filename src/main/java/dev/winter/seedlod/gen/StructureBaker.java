@@ -4,6 +4,7 @@ import com.mojang.serialization.MapCodec;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -32,12 +33,19 @@ import net.minecraft.world.level.block.WallBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.Aquifer;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseChunk;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.NoiseSettings;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.blending.Blender;
-import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
+import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
+import net.minecraft.world.level.levelgen.densityfunction.ScopedDensityBuffer;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.PoolElementStructurePiece;
@@ -54,20 +62,21 @@ import org.jspecify.annotations.Nullable;
 /**
  * Per-thread structure generator and baker owned by one {@link TileGen}.
  *
- * <p>Holds a fast {@link ChunkGenerator} wrapper (answering height queries directly from the thread's bound density
- * samplers and buffer pool instead of vanilla's per-call {@code NoiseChunk} + {@code Aquifer} allocation), a concrete
+ * <p>Holds a {@link ChunkGenerator} wrapper (answering height queries from a per-thread cache of vanilla's own exact
+ * {@code getBaseHeight}, since structures snap to those heights), a concrete
  * {@link WorldGenLevel} stage (zero proxy reflection), and reusable mipping scratch arrays.
  */
 final class StructureBaker {
-	private static final int SCOUT_STEP = 16;
-	private static final int MAX_HEIGHT_CACHE = 8192;
+	private static final int MAX_HEIGHT_CACHE = 1 << 16;
+	private static final Heightmap.Types[] HEIGHT_TYPES = Heightmap.Types.values();
+	/** Chunks of exact heights kept per thread (256 columns x every heightmap type each). */
+	private static final int MAX_HEIGHT_CHUNKS = 256;
+	/** Vanilla only places a start into chunks within this many chunks of its start chunk (structure references). */
+	private static final int REFERENCE_RADIUS = 8;
 	private static final int NO_HEIGHT = Integer.MIN_VALUE;
 	private static final Predicate<BlockState> MOTION_BLOCKING = Heightmap.Types.MOTION_BLOCKING.isOpaque();
 
 	private final WorldgenView view;
-	private final DensitySampler.Bound exactDensity;
-	private final DensitySampler.Bound strideDensity;
-	private final @Nullable FastSurfaceSampler fastSurface;
 	private final @Nullable FastBiomes fastBiomes;
 	private final Climate.Sampler climate;
 	private final BiomeResolver biomes;
@@ -77,10 +86,14 @@ final class StructureBaker {
 	private final Stage stage;
 	private final BitSet touched = new BitSet();
 
-	/** Per-thread caches of (blockX, blockZ) -> topmost solid block Y + 1 (exact for near levels, 4-block snapped for far). */
-	private final Long2IntOpenHashMap exactSolidHeights = new Long2IntOpenHashMap();
-	private final Long2IntOpenHashMap coarseSolidHeights = new Long2IntOpenHashMap();
-	private boolean coarseMode;
+	/**
+	 * Per-thread cache of (blockX, blockZ, heightmap type) -> vanilla's own {@code getBaseHeight}. Structures snap to
+	 * these heights, so anything short of vanilla's exact answer shifts whole structures or changes their pieces.
+	 */
+	private final Long2IntOpenHashMap heights = new Long2IntOpenHashMap();
+	/** The same heights a whole chunk at a time, for noise generators (see {@link #chunkHeights}). */
+	private final Long2ObjectOpenHashMap<int[]> chunkHeights = new Long2ObjectOpenHashMap<>();
+	private final @Nullable NoiseBasedChunkGenerator noiseGenerator;
 
 	// Baking scratch (reused across structures on this thread).
 	private final Long2IntOpenHashMap placed = new Long2IntOpenHashMap();
@@ -104,13 +117,8 @@ final class StructureBaker {
 	private int[] grpPrio3 = new int[0];
 	private byte[] grpLight = new byte[0];
 
-	StructureBaker(WorldgenView view, DensitySampler.Bound exactDensity, DensitySampler.Bound strideDensity,
-		@Nullable FastSurfaceSampler fastSurface, @Nullable FastBiomes fastBiomes,
-		Climate.Sampler climate, BiomeResolver biomes) {
+	StructureBaker(WorldgenView view, @Nullable FastBiomes fastBiomes, Climate.Sampler climate, BiomeResolver biomes) {
 		this.view = view;
-		this.exactDensity = exactDensity;
-		this.strideDensity = strideDensity;
-		this.fastSurface = fastSurface;
 		this.fastBiomes = fastBiomes;
 		this.climate = climate;
 		this.biomes = biomes;
@@ -118,8 +126,9 @@ final class StructureBaker {
 		this.heightAccessor = LevelHeightAccessor.create(view.minY, view.height);
 		this.heightGenerator = new HeightGenerator();
 		this.stage = new Stage(view, biomes);
-		this.exactSolidHeights.defaultReturnValue(NO_HEIGHT);
-		this.coarseSolidHeights.defaultReturnValue(NO_HEIGHT);
+		this.heights.defaultReturnValue(NO_HEIGHT);
+		// Only plain noise generators: a subclass may answer getBaseHeight its own way.
+		this.noiseGenerator = view.generator.getClass() == NoiseBasedChunkGenerator.class ? (NoiseBasedChunkGenerator) view.generator : null;
 		this.placed.defaultReturnValue(-1);
 		this.paletteMap.defaultReturnValue(-1);
 		this.mipGroups.defaultReturnValue(-1);
@@ -139,10 +148,10 @@ final class StructureBaker {
 	}
 
 	void releaseScratch() {
-		this.exactSolidHeights.clear();
-		this.exactSolidHeights.trim();
-		this.coarseSolidHeights.clear();
-		this.coarseSolidHeights.trim();
+		this.heights.clear();
+		this.heights.trim();
+		this.chunkHeights.clear();
+		this.chunkHeights.trim();
 		this.placed.clear();
 		this.placed.trim();
 		this.mipGroups.clear();
@@ -168,9 +177,8 @@ final class StructureBaker {
 	BakedStructure generateAndBake(Structures.VisibleSet set, int chunkX, int chunkZ, boolean coarseOnly) {
 		Structures structures = this.view.structures;
 		if (structures == null) return BakedStructure.EMPTY;
-		this.coarseMode = coarseOnly;
-		if (this.exactSolidHeights.size() > MAX_HEIGHT_CACHE) this.exactSolidHeights.clear();
-		if (this.coarseSolidHeights.size() > MAX_HEIGHT_CACHE) this.coarseSolidHeights.clear();
+		if (this.heights.size() > MAX_HEIGHT_CACHE) this.heights.clear();
+		if (this.chunkHeights.size() > MAX_HEIGHT_CHUNKS) this.chunkHeights.clear();
 
 		// Quick biome column check: reject chunks whose column has none of the set's biomes before running any entry.
 		int centerX = (chunkX << 4) + 8, centerZ = (chunkZ << 4) + 8;
@@ -198,8 +206,11 @@ final class StructureBaker {
 		return false;
 	}
 
-	/** Mirrors vanilla {@code ChunkGenerator.createStructures}'s weighted selection exactly. */
-	private @Nullable StructureStart generateStart(Structures.VisibleSet set, ChunkPos chunkPos, Structures structures) {
+	/**
+	 * Mirrors vanilla {@code ChunkGenerator.createStructures}'s weighted selection exactly, including trying hidden
+	 * (underground) entries: when one of those is what vanilla generates here, nothing visible is.
+	 */
+	@Nullable StructureStart generateStart(Structures.VisibleSet set, ChunkPos chunkPos, Structures structures) {
 		List<StructureSet.StructureSelectionEntry> entries = set.entries;
 		if (entries.size() == 1) {
 			StructureSet.StructureSelectionEntry entry = entries.getFirst();
@@ -220,9 +231,9 @@ final class StructureBaker {
 				idx++;
 			}
 			StructureSet.StructureSelectionEntry picked = remaining.get(idx);
-			if (Structures.isVisibleStructure(picked.structure().value())) {
-				StructureStart start = this.tryGenerate(picked.structure(), chunkPos, structures);
-				if (start != null && start.isValid()) return start;
+			StructureStart start = this.tryGenerate(picked.structure(), chunkPos, structures);
+			if (start != null && start.isValid()) {
+				return Structures.isVisibleStructure(picked.structure().value()) ? start : null;
 			}
 			remaining.remove(idx);
 			totalWeight -= picked.weight();
@@ -245,21 +256,33 @@ final class StructureBaker {
 		}
 	}
 
-	/** Places {@code start} once into {@link #stage}, builds its mip pyramid, and discards the mutable start. */
+	/**
+	 * Places {@code start} into {@link #stage} the way vanilla's {@code applyBiomeDecoration} does: chunk by chunk, each
+	 * chunk clipped to its own box and seeded with that chunk's feature seed, so random-dependent pieces (ruined portal
+	 * decay, per-chunk ground averaging) match. Then builds its mip pyramid and discards the mutable start.
+	 */
 	private BakedStructure bake(StructureStart start, ChunkPos startChunk, int minKeepLevel) {
 		BoundingBox startBox = start.getBoundingBox();
-		BoundingBox placeBox = new BoundingBox(
-			startBox.minX(), this.view.minY, startBox.minZ(),
-			startBox.maxX(), this.view.minY + this.view.height - 1, startBox.maxZ()
-		);
-
 		this.stage.reset(startChunk);
-		WorldgenRandom random = new WorldgenRandom(new LegacyRandomSource(0L));
-		random.setDecorationSeed(this.view.seed, startChunk.getMinBlockX(), startChunk.getMinBlockZ());
+		Structures structures = this.view.structures;
+		int decoration = structures == null ? -1 : structures.decorationIndex(start.getStructure());
+		WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
+		int minCx = Math.max(startBox.minX() >> 4, startChunk.x() - REFERENCE_RADIUS);
+		int maxCx = Math.min(startBox.maxX() >> 4, startChunk.x() + REFERENCE_RADIUS);
+		int minCz = Math.max(startBox.minZ() >> 4, startChunk.z() - REFERENCE_RADIUS);
+		int maxCz = Math.min(startBox.maxZ() >> 4, startChunk.z() + REFERENCE_RADIUS);
+		int boxMinY = this.view.minY + 1, boxMaxY = this.view.minY + this.view.height - 1;
 
 		try {
-			// Passing null StructureManager is safe for all vanilla surface structures; guarded by catch for custom mods.
-			start.placeInChunk(this.stage, null, this.heightGenerator, random, placeBox, startChunk);
+			for (int cx = minCx; cx <= maxCx; cx++) {
+				for (int cz = minCz; cz <= maxCz; cz++) {
+					long decorationSeed = random.setDecorationSeed(this.view.seed, cx << 4, cz << 4);
+					if (decoration >= 0) random.setFeatureSeed(decorationSeed, decoration & 0xFFFF, decoration >>> 16);
+					BoundingBox chunkBox = new BoundingBox(cx << 4, boxMinY, cz << 4, (cx << 4) + 15, boxMaxY, (cz << 4) + 15);
+					// Passing null StructureManager is safe for all vanilla surface structures; guarded by catch for custom mods.
+					start.placeInChunk(this.stage, null, this.heightGenerator, random, chunkBox, new ChunkPos(cx, cz));
+				}
+			}
 		} catch (RuntimeException e) {
 			Hooks.report("A structure failed to place on Seed LOD's terrain; skipping what failed", e);
 		}
@@ -472,103 +495,68 @@ final class StructureBaker {
 		return state.is(Blocks.STRUCTURE_VOID) || state.is(Blocks.STRUCTURE_BLOCK) || state.is(Blocks.JIGSAW) || state.is(Blocks.BARRIER);
 	}
 
-	/**
-	 * Fast cached solid surface height (topmost solid block Y + 1, or {@code minY} if empty) for column {@code (x, z)}.
-	 * Scouts around sea level in 16-block steps then binary-searches the 16-block bracket with {@code sampleValue}
-	 * (zero {@code DensityVolume} allocations). At far levels ({@link #coarseMode}), snaps to 8-block cells with
-	 * {@link #strideDensity}; at near levels, evaluates {@link #exactDensity} at vanilla's 4-block cell corners and
-	 * bilinearly interpolates inside each cell.
-	 */
+	/** Topmost solid block Y + 1 (vanilla {@code OCEAN_FLOOR_WG}) for column {@code (x, z)}. */
 	int solidHeight(int blockX, int blockZ) {
-		if (this.coarseMode) {
-			return this.cachedCorner(this.coarseSolidHeights, this.strideDensity, blockX & ~7, blockZ & ~7);
-		}
-		int x0 = blockX & ~3, z0 = blockZ & ~3;
-		int fx = blockX - x0, fz = blockZ - z0;
-		int h00 = this.cachedCorner(this.exactSolidHeights, this.exactDensity, x0, z0);
-		if (fx == 0 && fz == 0) return h00;
-		int h10 = fx == 0 ? h00 : this.cachedCorner(this.exactSolidHeights, this.exactDensity, x0 + 4, z0);
-		int h01 = fz == 0 ? h00 : this.cachedCorner(this.exactSolidHeights, this.exactDensity, x0, z0 + 4);
-		int h11 = (fx == 0 || fz == 0) ? (fx == 0 ? h01 : h10) : this.cachedCorner(this.exactSolidHeights, this.exactDensity, x0 + 4, z0 + 4);
-		int hx0 = h00 * (4 - fx) + h10 * fx;
-		int hx1 = h01 * (4 - fx) + h11 * fx;
-		return (hx0 * (4 - fz) + hx1 * fz + 8) >> 4;
+		return this.height(Heightmap.Types.OCEAN_FLOOR_WG, blockX, blockZ);
 	}
 
-	private int cachedCorner(Long2IntOpenHashMap cache, DensitySampler.Bound density, int x, int z) {
-		long key = (long) x << 32 | (z & 0xFFFFFFFFL);
-		int cached = cache.get(key);
+	/** Vanilla's own {@code getBaseHeight} for {@code type}, cached per thread. */
+	int height(Heightmap.Types type, int blockX, int blockZ) {
+		if (this.noiseGenerator != null) {
+			long chunk = ChunkPos.pack(blockX >> 4, blockZ >> 4);
+			int[] heights = this.chunkHeights.get(chunk);
+			if (heights == null) {
+				heights = this.chunkHeights(this.noiseGenerator, blockX >> 4, blockZ >> 4);
+				this.chunkHeights.put(chunk, heights);
+			}
+			return heights[((blockZ & 15) << 4 | (blockX & 15)) * HEIGHT_TYPES.length + type.ordinal()];
+		}
+		long key = (long) (blockX & 0x3FFFFFF) << 30 | (long) (blockZ & 0x3FFFFFF) << 4 | type.ordinal();
+		int cached = this.heights.get(key);
 		if (cached != NO_HEIGHT) return cached;
-		int result = this.findSurface(density, x, z, this.view.minY, this.view.minY + this.view.height - 1);
-		cache.put(key, result);
+		int result = this.view.generator.getBaseHeight(blockX, blockZ, type, this.heightAccessor, this.view.randomState);
+		this.heights.put(key, result);
 		return result;
 	}
 
-	private int findSurface(DensitySampler.Bound density, int x, int z, int minY, int maxY) {
-		if (this.fastSurface != null) {
-			return this.fastSurface.findSurfaceBlockY(x, z, minY, maxY);
-		}
-		// Most terrain sits within [seaLevel - 32, seaLevel + 112]; probe that band top-down first.
-		int bandLo = Math.max(minY, this.view.seaLevel - 32);
-		int bandHi = Math.min(maxY, this.view.seaLevel + 112);
-
-		int solidY = Integer.MIN_VALUE;
-		int airY = maxY + 1;
-		if (density.sampleValue(x, bandHi, z) > 0.0F) {
-			// Mountain above bandHi: step upward until air or maxY.
-			solidY = bandHi;
-			for (int y = bandHi + SCOUT_STEP; y <= maxY; y += SCOUT_STEP) {
-				if (density.sampleValue(x, y, z) <= 0.0F) {
-					airY = y;
-					break;
-				}
-				solidY = y;
-			}
-			if (airY > maxY) {
-				if (density.sampleValue(x, maxY, z) > 0.0F) return maxY + 1;
-				airY = maxY;
-			}
-		} else {
-			airY = bandHi;
-			for (int y = bandHi - SCOUT_STEP; y >= bandLo; y -= SCOUT_STEP) {
-				if (density.sampleValue(x, y, z) > 0.0F) {
-					solidY = y;
-					break;
-				}
-				airY = y;
-			}
-			if (solidY == Integer.MIN_VALUE) {
-				// Below bandLo (deep ocean, void, or low dimension like The End): scan down to minY.
-				for (int y = bandLo - SCOUT_STEP; y >= minY; y -= SCOUT_STEP) {
-					if (density.sampleValue(x, y, z) > 0.0F) {
-						solidY = y;
-						break;
+	/**
+	 * Every heightmap type for all 256 columns of a chunk, exactly as {@code NoiseBasedChunkGenerator.getBaseHeight}
+	 * answers them (same density volume, aquifer and fluid picker), but from one {@link NoiseChunk} for the chunk instead
+	 * of one per column: neighbouring columns share interpolation cell corners, so this costs about one column's worth.
+	 */
+	private int[] chunkHeights(NoiseBasedChunkGenerator generator, int chunkX, int chunkZ) {
+		int types = HEIGHT_TYPES.length;
+		int[] out = new int[256 * types];
+		Arrays.fill(out, this.heightAccessor.getMinY());
+		NoiseGeneratorSettings settings = generator.generatorSettings().value();
+		NoiseSettings noise = settings.noiseSettings().clampToHeightAccessor(this.heightAccessor);
+		if (noise.height() <= 0) return out;
+		int minX = chunkX << 4, minZ = chunkZ << 4;
+		DensityVolume volume = new DensityVolume(16, noise.height(), 16, minX, noise.minY(), minZ);
+		BlockState defaultBlock = settings.defaultBlock();
+		int allTypes = (1 << types) - 1;
+		try (NoiseChunk chunk = new NoiseChunk(this.view.randomState, null, settings, generator.globalFluidPicker.get(), Blender.empty(), volume);
+			ScopedDensityBuffer density = chunk.cachingSamplers().get(settings.noiseRouter().finalDensity()).sampleVolume(volume)) {
+			Aquifer aquifer = chunk.aquifer();
+			for (int z = 0; z < 16; z++) {
+				for (int x = 0; x < 16; x++) {
+					int base = (z << 4 | x) * types;
+					int missing = allTypes;
+					for (int y = volume.sizeY() - 1; y >= 0 && missing != 0; y--) {
+						int blockY = volume.blockY(y);
+						BlockState state = aquifer.computeSubstance(minX + x, blockY, minZ + z, density.get(volume.indexUnchecked(x, y, z)));
+						if (state == null) state = defaultBlock;
+						for (int t = 0; t < types; t++) {
+							if ((missing & 1 << t) != 0 && HEIGHT_TYPES[t].isOpaque().test(state)) {
+								out[base + t] = blockY + 1;
+								missing &= ~(1 << t);
+							}
+						}
 					}
-					airY = y;
-				}
-				if (solidY == Integer.MIN_VALUE) {
-					if (density.sampleValue(x, minY, z) <= 0.0F) return minY;
-					solidY = minY;
 				}
 			}
 		}
-
-		// Binary search inside [solidY, airY): density(solidY) > 0, density(airY) <= 0.
-		int lo = solidY, hi = airY;
-		while (hi - lo > 1) {
-			int mid = (lo + hi) >> 1;
-			if (density.sampleValue(x, mid, z) > 0.0F) lo = mid;
-			else hi = mid;
-		}
-		return lo + 1;
-	}
-
-	int height(Heightmap.Types type, int blockX, int blockZ) {
-		int solid = this.solidHeight(blockX, blockZ);
-		if (!this.view.defaultFluid.isAir() && type.isOpaque().test(this.view.defaultFluid)) {
-			return Math.max(solid, this.view.seaLevel);
-		}
-		return solid;
+		return out;
 	}
 
 	private void ensureCurCapacity(int needed) {
@@ -620,8 +608,8 @@ final class StructureBaker {
 	}
 
 	/**
-	 * Lightweight {@link ChunkGenerator} delegating everything to {@code view.generator} except height/column queries,
-	 * which run on this thread's cached density samplers.
+	 * Lightweight {@link ChunkGenerator} using the fast biome source, answering height queries from {@link #heights}
+	 * and column queries from {@code view.generator}.
 	 */
 	private final class HeightGenerator extends ChunkGenerator {
 		HeightGenerator() {
@@ -640,19 +628,7 @@ final class StructureBaker {
 
 		@Override
 		public NoiseColumn getBaseColumn(int x, int z, LevelHeightAccessor height, RandomState random) {
-			int minY = Math.max(view.minY, height.getMinY());
-			int maxY = Math.min(view.minY + view.height, height.getMaxY() + 1);
-			int len = Math.max(0, maxY - minY);
-			BlockState[] col = new BlockState[len];
-			int solidTop = StructureBaker.this.solidHeight(x, z);
-			BlockState air = Blocks.AIR.defaultBlockState();
-			for (int i = 0; i < len; i++) {
-				int y = minY + i;
-				if (y < solidTop) col[i] = view.defaultBlock;
-				else if (y < view.seaLevel) col[i] = view.defaultFluid;
-				else col[i] = air;
-			}
-			return new NoiseColumn(minY, col);
+			return view.generator.getBaseColumn(x, z, height, view.randomState);
 		}
 
 		@Override
@@ -764,7 +740,6 @@ final class StructureBaker {
 				return s == null ? Fluids.EMPTY.defaultFluidState() : s.getFluidState();
 			}
 			if (y >= this.view.seaLevel || this.view.defaultFluid.isAir()) return Fluids.EMPTY.defaultFluidState();
-			if (coarseMode) return this.view.defaultFluid.getFluidState();
 			return y >= solidHeight(pos.getX(), pos.getZ()) ? this.view.defaultFluid.getFluidState() : Fluids.EMPTY.defaultFluidState();
 		}
 

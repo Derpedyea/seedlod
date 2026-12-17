@@ -67,3 +67,6 @@ accessible field net/minecraft/world/level/levelgen/material/MaterialSystem surf
 accessible field net/minecraft/world/level/levelgen/material/MaterialSystem noiseRandom Lnet/minecraft/world/level/levelgen/PositionalRandomFactory;
 accessible field net/minecraft/world/level/levelgen/XoroshiroRandomSource$XoroshiroPositionalRandomFactory seedLo J
 accessible field net/minecraft/world/level/levelgen/XoroshiroRandomSource$XoroshiroPositionalRandomFactory seedHi J
+
+# Exact structure heights: vanilla's per-column getBaseHeight, batched a chunk at a time with the same fluid picker.
+accessible field net/minecraft/world/level/levelgen/NoiseBasedChunkGenerator globalFluidPicker Ljava/util/function/Supplier;

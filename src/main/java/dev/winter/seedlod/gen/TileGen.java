@@ -139,7 +139,7 @@ public final class TileGen implements AutoCloseable {
 		}
 		this.planter = new TreePlanter(view.trees, view.randomState.seed());
 		this.realTrees = new RealTrees(view, this.biomes);
-		this.structures = new StructureBaker(view, this.exactDensity, this.strideDensity, this.fastSurface, this.fastBiomes, climate, this.biomes);
+		this.structures = new StructureBaker(view, this.fastBiomes, climate, this.biomes);
 		this.frost = new Frost(view);
 		this.modified = new ModifiedArea(view);
 	}
@@ -288,6 +288,11 @@ public final class TileGen implements AutoCloseable {
 		} finally {
 			Hooks.exit(previous);
 		}
+	}
+
+	/** This generator's structure baker, for the structure comparison in {@link Bench}. */
+	StructureBaker structureBaker() {
+		return this.structures;
 	}
 
 	/**

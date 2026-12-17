@@ -61,7 +61,7 @@ public final class WorldgenView implements WorldgenContext {
 		BiomeSource biomes = generator.getBiomeSource();
 		this.features = new BiomeFeatures(biomes.possibleBiomes(), features);
 		this.trees = new BiomeTrees(this.features);
-		this.structures = structureState != null && structureTemplates != null ? new Structures(structureState, structureTemplates) : null;
+		this.structures = structureState != null && structureTemplates != null ? new Structures(structureState, structureTemplates, registries) : null;
 		this.settings = settings;
 		this.biomes = biomes;
 		this.genContext = new WorldGenerationContext(generator, heightAccessor);

@@ -1,5 +1,6 @@
 package dev.winter.seedlod.gen;
 
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -9,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import net.minecraft.core.Holder;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Rotation;
@@ -43,6 +46,11 @@ public final class Structures {
 	private static final int MAX_COARSE_CACHE = 16_384;
 	private static final int LOCK_STRIPES = 64;
 
+	/** Vanilla's feature seed salt for placing {@code structure} (step ordinal << 16 | index), or -1 if unknown. */
+	int decorationIndex(Structure structure) {
+		return this.decorationIndices.getInt(structure);
+	}
+
 	static final class VisibleSet {
 		final int index;
 		final StructurePlacement placement;
@@ -73,6 +81,8 @@ public final class Structures {
 
 	private record RotationKey(StructureTemplate template, Rotation rotation) {}
 	private final ConcurrentHashMap<RotationKey, List<JigsawBlockInfo>> connectors = new ConcurrentHashMap<>();
+	/** Structure -> (step ordinal << 16 | index within step), vanilla's feature seed salt when it places structures. */
+	private final Reference2IntOpenHashMap<Structure> decorationIndices = new Reference2IntOpenHashMap<>();
 
 	/** Per world, keyed by the resolved template so a replacement after a reload gets a fresh entry. */
 	public List<JigsawBlockInfo> connectors(StructureTemplate template, Rotation rotation, Supplier<List<JigsawBlockInfo>> load) {
@@ -80,10 +90,18 @@ public final class Structures {
 		return new ArrayList<>(this.connectors.computeIfAbsent(key, k -> List.copyOf(load.get())));
 	}
 
-	public Structures(ChunkGeneratorStructureState state, StructureTemplateManager templates) {
+	public Structures(ChunkGeneratorStructureState state, StructureTemplateManager templates, RegistryAccess registries) {
 		this.state = state;
 		this.templates = templates;
 		for (int i = 0; i < LOCK_STRIPES; i++) this.bakeLocks[i] = new ReentrantLock();
+
+		// Same order as ChunkGenerator.applyBiomeDecoration: registry order, counted per generation step.
+		this.decorationIndices.defaultReturnValue(-1);
+		int[] perStep = new int[GenerationStep.Decoration.values().length];
+		registries.lookupOrThrow(Registries.STRUCTURE).stream().forEach(structure -> {
+			int step = structure.step().ordinal();
+			this.decorationIndices.put(structure, step << 16 | perStep[step]++);
+		});
 
 		List<VisibleSet> visible = new ArrayList<>();
 		for (Holder<StructureSet> holder : state.possibleStructureSets()) {
@@ -140,6 +158,11 @@ public final class Structures {
 		return adjust != TerrainAdjustment.BURY && adjust != TerrainAdjustment.ENCAPSULATE;
 	}
 
+	/** Receives one candidate start chunk of a visible set. */
+	interface CandidateSink {
+		void accept(VisibleSet set, int chunkX, int chunkZ);
+	}
+
 	/** Finds every visible structure that can overlap {@code tile} and stamps it at {@code tile.lvl}. */
 	void stampInto(Tile tile, StructureBaker baker, BitSet touched) {
 		int lvl = tile.lvl;
@@ -147,12 +170,16 @@ public final class Structures {
 		int areaMinZ = tile.voxelZ << lvl;
 		int areaMaxX = ((tile.voxelX + tile.size) << lvl) - 1;
 		int areaMaxZ = ((tile.voxelZ + tile.size) << lvl) - 1;
+		this.forEachCandidate((areaMinX >> 4) - SEARCH_RADIUS_CHUNKS, (areaMinZ >> 4) - SEARCH_RADIUS_CHUNKS,
+			(areaMaxX >> 4) + SEARCH_RADIUS_CHUNKS, (areaMaxZ >> 4) + SEARCH_RADIUS_CHUNKS, lvl <= 2,
+			(set, cx, cz) -> this.resolveAndStamp(set, cx, cz, tile, areaMinX, areaMinZ, areaMaxX, areaMaxZ, baker, touched));
+	}
 
-		int minChunkX = (areaMinX >> 4) - SEARCH_RADIUS_CHUNKS;
-		int maxChunkX = (areaMaxX >> 4) + SEARCH_RADIUS_CHUNKS;
-		int minChunkZ = (areaMinZ >> 4) - SEARCH_RADIUS_CHUNKS;
-		int maxChunkZ = (areaMaxZ >> 4) + SEARCH_RADIUS_CHUNKS;
-
+	/**
+	 * Calls {@code sink} for every chunk in the inclusive range where a visible set's placement starts a structure.
+	 * Custom modded placements with no known grid are scanned chunk by chunk only when {@code scanUnknown} is true.
+	 */
+	void forEachCandidate(int minChunkX, int minChunkZ, int maxChunkX, int maxChunkZ, boolean scanUnknown, CandidateSink sink) {
 		long seed = this.state.getLevelSeed();
 		for (VisibleSet set : this.sets) {
 			StructurePlacement placement = set.placement;
@@ -167,7 +194,7 @@ public final class Structures {
 						int cx = candidate.x(), cz = candidate.z();
 						if (cx < minChunkX || cx > maxChunkX || cz < minChunkZ || cz > maxChunkZ) continue;
 						if (!placement.isStructureChunk(this.state, cx, cz)) continue;
-						this.resolveAndStamp(set, cx, cz, tile, areaMinX, areaMinZ, areaMaxX, areaMaxZ, baker, touched);
+						sink.accept(set, cx, cz);
 					}
 				}
 			} else if (placement instanceof ConcentricRingsStructurePlacement rings) {
@@ -177,22 +204,20 @@ public final class Structures {
 					int cx = pos.x(), cz = pos.z();
 					if (cx < minChunkX || cx > maxChunkX || cz < minChunkZ || cz > maxChunkZ) continue;
 					if (!placement.isStructureChunk(this.state, cx, cz)) continue;
-					this.resolveAndStamp(set, cx, cz, tile, areaMinX, areaMinZ, areaMaxX, areaMaxZ, baker, touched);
+					sink.accept(set, cx, cz);
 				}
 			} else if (placement instanceof DimensionOriginStructurePlacement) {
 				ChunkPos origin = this.state.getDimensionOrigin();
 				int cx = origin.x(), cz = origin.z();
 				if (cx >= minChunkX && cx <= maxChunkX && cz >= minChunkZ && cz <= maxChunkZ
 					&& placement.isStructureChunk(this.state, cx, cz)) {
-					this.resolveAndStamp(set, cx, cz, tile, areaMinX, areaMinZ, areaMaxX, areaMaxZ, baker, touched);
+					sink.accept(set, cx, cz);
 				}
-			} else if (lvl <= 2) {
+			} else if (scanUnknown) {
 				// Custom modded placement type with unknown grid spacing: scan chunks only at near levels.
 				for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
 					for (int cx = minChunkX; cx <= maxChunkX; cx++) {
-						if (placement.isStructureChunk(this.state, cx, cz)) {
-							this.resolveAndStamp(set, cx, cz, tile, areaMinX, areaMinZ, areaMaxX, areaMaxZ, baker, touched);
-						}
+						if (placement.isStructureChunk(this.state, cx, cz)) sink.accept(set, cx, cz);
 					}
 				}
 			}
