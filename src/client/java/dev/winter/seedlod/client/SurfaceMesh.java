@@ -64,7 +64,7 @@ final class SurfaceMesh {
 	}
 
 	/** Words are the packed faces and palette in a pooled block, or null for an empty mesh. */
-	record Data(@Nullable ByteBuffer words, int count, int minY, int maxY, int[] ends, FaceBounds bounds) {}
+	record Data(@Nullable ByteBuffer words, int count, int minY, int maxY, FaceBounds bounds) {}
 
 	// Border tints use the same seed lookup for fresh and cached slabs.
 	Data build(ColumnSlab slab, int floor, int sea, NativeTerrain.Detail detail, BiomeResolver border) {
@@ -135,7 +135,7 @@ final class SurfaceMesh {
 				int top = (slab.voxelMinY + y + 1) * step;
 				// A tree crown must not stretch down a cliff like a solid green pillar. Preserve
 				// the air gap below leaves in the finer levels, with the ground as a second layer.
-				if (slab.lvl <= 2 && !waterColumn(state)) {
+				if (slab.lvl <= 2 && !waterColumn(state) && !state.is(Blocks.ICE)) {
 					int trunk = y - 1;
 					while (trunk >= 0 && trunk >= y - 8 && !emptySurface(slab.state(dest, trunk))) trunk--;
 					int ground = trunk;
@@ -155,16 +155,18 @@ final class SurfaceMesh {
 				}
 				boolean water = waterColumn(state);
 				if (water) state = Blocks.WATER.defaultBlockState();
-				if (water && top == seaTop) top = sea;
+				boolean ice = !snow && state.is(Blocks.ICE);
+				if ((water || ice) && top == seaTop) top = sea;
 				int h = top - floor;
 				if (h < 1 || h > 4095) throw new IllegalArgumentException("Unsupported column height " + h);
 				highest = Math.max(highest, h);
-				if (water && slab.lvl <= LAST_BED_LEVEL) {
+				if ((water || ice) && slab.lvl <= LAST_BED_LEVEL) {
 					// Peel off the surface. The regular terrain pass can now close
 					// submerged cliffs against the neighbouring floor heights.
 					waterLayer = true;
 					waterHeights[dest] = h;
-					waterTops[dest] = sprite(dest, h - step, state, 0) | waterDepth(slab, dest, y) << 20;
+					waterTops[dest] = sprite(dest, h - step, state, 0);
+					if (water) waterTops[dest] |= waterDepth(slab, dest, y) << 20;
 					while (--y >= 0) {
 						state = slab.state(dest, y);
 						if (!emptySurface(state) && !waterColumn(state)) break;
@@ -232,7 +234,13 @@ final class SurfaceMesh {
 					int other = neighbor(i, side);
 					if (other < 0) continue; // Never seal a tile boundary with an opaque water wall.
 					int bottom = Math.max(heights[i], Math.max(heights[other], waterHeights[other]));
-					if (bottom < h) wallSegment(i, x, z, side, Blocks.WATER.defaultBlockState(), h, bottom);
+					if (bottom >= h) continue;
+					int wallTop = h;
+					if (tag(waterTops[i]) == TerrainModels.ICE) {
+						wallSegment(i, x, z, side, Blocks.ICE.defaultBlockState(), h, h - 1);
+						wallTop--;
+					}
+					if (bottom < wallTop) wallSegment(i, x, z, side, Blocks.WATER.defaultBlockState(), wallTop, bottom);
 				}
 			}
 		}
@@ -373,11 +381,19 @@ final class SurfaceMesh {
 		if (this.count + this.used + 2 > MAX_WORDS) throw new MeshFull();
 		if (this.count == this.words.length) this.words = Arrays.copyOf(this.words, this.count * 2);
 		int bucket = face == 6 || face == 0 ? 5 : face - 1;
-		// Water is a contiguous suffix for the separate translucent shader pass.
-		if (face == 0 && (this.entries[(color & 0xfffff) * 2] >>> 24) == TerrainModels.WATER) bucket = FaceBounds.WATER;
+		// Keep ice immediately before water so both can share one native draw.
+		if (bucket == 5) {
+			int tag = tag(color);
+			if (face == 0 && tag == TerrainModels.WATER) bucket = FaceBounds.WATER;
+			if (tag == TerrainModels.ICE) bucket = FaceBounds.ICE;
+		}
 		this.facing[this.count / 2] = (byte) bucket;
 		this.words[this.count++] = x | z << 6 | h << 12 | face << 24 | (color >>> 20) << 27;
 		this.words[this.count++] = extent | color << 12;
+	}
+
+	private int tag(int color) {
+		return entries[(color & 0xfffff) * 2] >>> 24;
 	}
 
 	private int sprite(int i, int y, BlockState state, int side) {
@@ -430,7 +446,6 @@ final class SurfaceMesh {
 	private Data finish(int floor, int height) {
 		// Bucket the four walls and undersides in order, then tops and unrestricted models.
 		// The vertex shader can skip up to three whole ranges using one indexed draw.
-		int[] ends = new int[6];
 		int[] groups = new int[FaceBounds.BUCKETS * FaceBounds.GROUPS];
 		for (int i = 0; i < this.count; i += 2) {
 			int bucket = this.facing[i / 2];
@@ -454,9 +469,7 @@ final class SurfaceMesh {
 			packed.put(dest, this.words[i]);
 			packed.put(dest + 1, this.words[i + 1] + base);
 		}
-		for (int side = 1; side <= 5; side++) ends[side] = groups[side * FaceBounds.GROUPS - 1];
-		ends[0] = groups[FaceBounds.WATER * FaceBounds.GROUPS - 1]; // start of water
-		return new Data(block, this.count / 2, floor, floor + height, ends, new FaceBounds(packed, groups, step));
+		return new Data(block, this.count / 2, floor, floor + height, new FaceBounds(packed, groups, step));
 	}
 
 	private static final class MeshFull extends RuntimeException {}
@@ -515,8 +528,11 @@ final class SurfaceMesh {
 		for (int i = 0; i < CELLS; i++) {
 			int y = this.heights[i] - 1;
 			this.tops[i] = -1;
-			if (!waterColumn(at(i, y))) continue;
-			this.tops[i] = waterTop(i, y);
+			BlockState top = at(i, y);
+			boolean water = waterColumn(top);
+			boolean ice = top != null && top.is(Blocks.ICE);
+			waterHeights[i] = water || ice ? heights[i] : 0;
+			if (water) this.tops[i] = waterTop(i, y);
 		}
 		int[] adj = new int[6];
 		for (int i = 0; i < CELLS; i++) {
@@ -550,6 +566,9 @@ final class SurfaceMesh {
 				}
 				for (int side = 0; side < 6; side++) {
 					if (side == 5 && y == 0) continue;
+					// The neighbouring tile can carry the same ice sheet. A speculative
+					// wall here shows through the surface as a bright grid across rivers.
+					if (adj[side] < 0 && state.is(Blocks.ICE) && waterColumn(at(i, y - 1))) continue;
 					BlockState other = at(adj[side], y + TerrainModels.SIDES[side].getStepY());
 					if (other != null) {
 						if (other.isSolidRender()) continue;
@@ -580,7 +599,7 @@ final class SurfaceMesh {
 						if (light >= 0) {
 							shelter = 15 - (light >> 4);
 							emission = Math.max(emission, light & 15);
-						} else if (tops[sample] >= 0) {
+						} else if (waterHeights[sample] > 0) {
 							// Match the one level of skylight lost per water block in captured chunks.
 							shelter = Math.clamp(heights[sample] - sy, 0, 15);
 						} else if (solid || state.is(BlockTags.LEAVES)) {

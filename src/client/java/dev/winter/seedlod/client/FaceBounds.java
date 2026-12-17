@@ -6,7 +6,7 @@ import org.joml.FrustumIntersection;
 /** Conservative local bounds for contiguous groups of faces within a directional bucket. */
 final class FaceBounds {
 	private static final int SIZE = 16, DIV = SurfaceMesh.SIDE / SIZE;
-	static final int GROUPS = DIV * DIV, BUCKETS = 7, WATER = 6;
+	static final int GROUPS = DIV * DIV, BUCKETS = 8, ICE = 6, WATER = 7;
 
 	static int group(int word) {
 		return (word & 63) / SIZE + ((word >>> 6) & 63) / SIZE * DIV;
@@ -59,15 +59,27 @@ final class FaceBounds {
 		}
 	}
 
-	enum Layer { ALL, OPAQUE, SURFACE }
+	// Native draws ice over the bed. Iris keeps it with terrain, out of pack water shaders.
+	enum Layer {
+		ALL(0, BUCKETS), OPAQUE(0, ICE), SURFACE(ICE, BUCKETS),
+		IRIS_TERRAIN(0, WATER), IRIS_WATER(WATER, BUCKETS);
+
+		final int from, limit;
+		Layer(int from, int limit) {
+			this.from = from * GROUPS;
+			this.limit = limit * GROUPS;
+		}
+	}
+
+	int start(Layer layer) {
+		return layer.from == 0 ? 0 : ends[layer.from - 1];
+	}
 
 	// Half-open draw ranges. Only distant meshes need the synthetic refracting floor.
 	int select(int[] ranges, FrustumIntersection planes, float x, float y, float z, Layer layer) {
-		int from = layer == Layer.SURFACE ? WATER * GROUPS : 0;
-		int limit = layer == Layer.OPAQUE ? WATER * GROUPS : ends.length;
-		int first = from == 0 ? 0 : ends[from - 1];
+		int first = start(layer);
 		int used = 0;
-		for (int i = from; i < limit; i++) {
+		for (int i = layer.from; i < layer.limit; i++) {
 			int end = ends[i];
 			if (first == end) continue;
 			if (visible(i, planes, x, y, z)) {

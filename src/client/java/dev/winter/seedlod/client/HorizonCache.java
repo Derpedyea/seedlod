@@ -58,13 +58,13 @@ final class HorizonCache implements AutoCloseable {
 	private final Matrix4f depth = new Matrix4f();
 	private final Vector3f scale = new Vector3f();
 	private Vec3 position;
-	private long lastDraw;
+	private long lastDraw, lastMask;
 	private int lastRange;
 	boolean prepared;
 	long renders, hits;
 
 	// Work in camera-relative coordinates. Only the delta between the two origins is cast to float.
-	Part prepare(CameraRenderState camera, Matrix4f view, RenderTarget main, int range, long version) {
+	Part prepare(CameraRenderState camera, Matrix4f view, RenderTarget main, int range, long sceneVersion, long maskVersion) {
 		int width = main.width, height = main.height;
 		int w = width + 2 * ((width + 39) / 40), h = height + 2 * ((height + 39) / 40);
 		if (this.target == null || this.target.width != w || this.target.height != h
@@ -85,9 +85,15 @@ final class HorizonCache implements AutoCloseable {
 		// Bound parallax at the vanilla view distance. The extra geometry under vanilla
 		// protects against missing chunks and does not change the visible range.
 		double limit = Math.min(0.36, range * range * 0.000025);
+		// A newly built chunk needs the new handoff on this frame, even if the
+		// previous image would still be reusable at the current camera pose.
+		if (maskVersion != this.lastMask) {
+			this.position = this.pendingPosition = null;
+			this.lastMask = maskVersion;
+		}
 		if (this.pendingPosition != null) {
 			// Never combine halves spanning a mesh replacement, resize, FOV change or teleport.
-			if (version == this.pendingVersion && range == this.lastRange && now - this.pendingTime < 50_000_000L
+			if (sceneVersion == this.pendingVersion && range == this.lastRange && now - this.pendingTime < 50_000_000L
 					&& this.pendingProjection.equals(camera.projectionMatrix)
 					&& this.pendingPosition.distanceToSqr(camera.pos) < limit) {
 				Matrix4f pending = new Matrix4f(this.pendingProjection).m22(0).m32(0.025f).mul(this.pendingView);
@@ -114,7 +120,7 @@ final class HorizonCache implements AutoCloseable {
 				return Part.REUSE;
 			ensureStaging();
 			this.pendingTime = now;
-			this.pendingVersion = version;
+			this.pendingVersion = sceneVersion;
 			this.pendingPosition = camera.pos;
 			this.pendingView.set(view);
 			this.pendingProjection.set(camera.projectionMatrix);
