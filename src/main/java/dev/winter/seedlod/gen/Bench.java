@@ -30,6 +30,9 @@ public final class Bench {
 		if (Boolean.getBoolean("seedlod.compareNative")) {
 			return compareNative(view, centerX, centerZ, Math.max(1, tiles / 2));
 		}
+		if (Boolean.getBoolean("seedlod.compareStructures")) {
+			return compareStructures(view, centerX, centerZ, tiles);
+		}
 		if (Boolean.getBoolean("seedlod.compareGpu")) {
 			return compareGpu(view, lvl, Math.floorDiv(firstX, 2), Math.floorDiv(firstZ, 2), Math.max(1, tiles / 2));
 		}
@@ -372,6 +375,163 @@ public final class Bench {
 		long h = 1;
 		for (Future<Long> job : jobs) h = h * 1_000_003 + job.get();
 		return h;
+	}
+
+	/**
+	 * Generates every visible structure start within {@code radius} chunks both the vanilla way (real proto chunks at
+	 * STRUCTURE_STARTS) and Seed LOD's way, compares their pieces, then compares baked level 0 blocks against the real,
+	 * fully generated world for up to {@code seedlod.compareBlocks} matched structures.
+	 */
+	private static String compareStructures(WorldgenView view, int centerX, int centerZ, int radius) {
+		var level = view.level;
+		Structures structures = view.structures;
+		if (level == null || structures == null) return "structure comparison needs a server level with structures";
+		int blockSamples = Integer.getInteger("seedlod.compareBlocks", 24);
+		int ccx = centerX >> 4, ccz = centerZ >> 4;
+		record Candidate(Structures.VisibleSet set, int cx, int cz) {}
+		List<Candidate> candidates = new ArrayList<>();
+		structures.forEachCandidate(ccx - radius, ccz - radius, ccx + radius, ccz + radius, true,
+			(set, cx, cz) -> candidates.add(new Candidate(set, cx, cz)));
+		candidates.sort(java.util.Comparator.comparingLong(c -> (long) (c.cx - ccx) * (c.cx - ccx) + (long) (c.cz - ccz) * (c.cz - ccz)));
+
+		var stats = new java.util.TreeMap<String, int[]>();
+		int both = 0, exact = 0, onlyVanilla = 0, onlyLod = 0, wrongType = 0, sampled = 0;
+		long blocks = 0, sameState = 0, sameBlock = 0, coarseNs = 0, fullNs = 0;
+		var log = org.slf4j.LoggerFactory.getLogger("seedlod");
+		try (TileGen gen = new TileGen(view)) {
+			StructureBaker baker = gen.structureBaker();
+			log.info("[bench] heights: {}", compareHeights(view, baker, centerX, centerZ, radius));
+			for (Candidate c : candidates) {
+				var chunk = level.getChunk(c.cx, c.cz, net.minecraft.world.level.chunk.status.ChunkStatus.STRUCTURE_STARTS);
+				net.minecraft.world.level.levelgen.structure.StructureStart vanilla = null;
+				for (var entry : c.set.entries) {
+					var start = chunk.getStartForStructure(entry.structure().value());
+					if (start != null && start.isValid()) vanilla = start;
+				}
+				if (vanilla != null && !Structures.isVisibleStructure(vanilla.getStructure())) vanilla = null;
+				var lod = baker.generateStart(c.set, new net.minecraft.world.level.ChunkPos(c.cx, c.cz), structures);
+				String name = vanilla != null ? key(view, vanilla) : lod != null ? key(view, lod) : null;
+				if (name == null) continue;
+				int[] st = stats.computeIfAbsent(name, k -> new int[7]);
+				if (vanilla == null) {
+					onlyLod++;
+					st[2]++;
+					log.info("[bench] structure only in LOD: {} at chunk {} {}", name, c.cx, c.cz);
+					continue;
+				}
+				if (lod == null) {
+					onlyVanilla++;
+					st[1]++;
+					log.info("[bench] structure missing from LOD: {} at chunk {} {} box {}", name, c.cx, c.cz, vanilla.getBoundingBox());
+					continue;
+				}
+				if (vanilla.getStructure() != lod.getStructure()) {
+					wrongType++;
+					st[3]++;
+					log.info("[bench] structure type differs at chunk {} {}: vanilla {} LOD {}", c.cx, c.cz, name, key(view, lod));
+					continue;
+				}
+				both++;
+				st[0]++;
+				boolean same = vanilla.getPieces().size() == lod.getPieces().size();
+				for (int i = 0; same && i < vanilla.getPieces().size(); i++) {
+					same = vanilla.getPieces().get(i).getBoundingBox().equals(lod.getPieces().get(i).getBoundingBox());
+				}
+				if (same) {
+					exact++;
+					st[4]++;
+				} else {
+					var vb = vanilla.getBoundingBox();
+					var lb = lod.getBoundingBox();
+					log.info("[bench] structure pieces differ: {} at chunk {} {}: vanilla {} pieces {} LOD {} pieces {} (dy {})", name, c.cx, c.cz,
+						vanilla.getPieces().size(), vb, lod.getPieces().size(), lb, lb.minY() - vb.minY());
+				}
+				if (sampled >= blockSamples) continue;
+				sampled++;
+				long t0 = System.nanoTime();
+				baker.generateAndBake(c.set, c.cx, c.cz, true);
+				long t1 = System.nanoTime();
+				BakedStructure baked = baker.generateAndBake(c.set, c.cx, c.cz, false);
+				long t2 = System.nanoTime();
+				coarseNs += t1 - t0;
+				fullNs += t2 - t1;
+				if (baked == BakedStructure.EMPTY || baked.mips[0] == null) continue;
+				long[] counts = compareBlocks(level, baked);
+				blocks += counts[0];
+				sameState += counts[1];
+				sameBlock += counts[2];
+				st[5] += (int) counts[0];
+				st[6] += (int) counts[1];
+				log.info("[bench] structure blocks: {} at chunk {} {}: {}/{} states match ({}%), {} same block, best dy {} ({} match)",
+					name, c.cx, c.cz, counts[1], counts[0], counts[0] == 0 ? 0 : counts[1] * 100 / counts[0], counts[2], counts[3], counts[4]);
+			}
+		}
+		StringBuilder types = new StringBuilder();
+		stats.forEach((k, v) -> types.append(String.format("%n  %s: both %d, exact %d, vanilla only %d, LOD only %d, other type %d, blocks %d/%d",
+			k, v[0], v[4], v[1], v[2], v[3], v[6], v[5])));
+		return String.format("structures within %d chunks: %d candidates, %d in both (%d exact pieces), %d vanilla only, %d LOD only, %d other type; "
+			+ "blocks %d/%d states match (%.1f%%), %d same block (%.1f%%); bake ms coarse %.1f full %.1f over %d%s",
+			radius, candidates.size(), both, exact, onlyVanilla, onlyLod, wrongType, sameState, blocks,
+			blocks == 0 ? 0.0 : sameState * 100.0 / blocks, sameBlock, blocks == 0 ? 0.0 : sameBlock * 100.0 / blocks, coarseNs / 1e6, fullNs / 1e6, sampled, types);
+	}
+
+	/** Seed LOD's structure height queries against vanilla's {@code getBaseHeight} on a grid around the center. */
+	private static String compareHeights(WorldgenView view, StructureBaker baker, int centerX, int centerZ, int radius) {
+		var level = view.level;
+		StringBuilder out = new StringBuilder();
+		int step = Math.max(1, radius * 16 / 48);
+		for (var type : new net.minecraft.world.level.levelgen.Heightmap.Types[] {
+			net.minecraft.world.level.levelgen.Heightmap.Types.WORLD_SURFACE_WG, net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG}) {
+			long n = 0, exact = 0, absErr = 0;
+			int maxErr = 0;
+			long[] hist = new long[9];
+			for (int dz = -48; dz < 48; dz++)
+				for (int dx = -48; dx < 48; dx++) {
+					int x = centerX + dx * step + (dz & 3), z = centerZ + dz * step + (dx & 3);
+					int want = view.generator.getBaseHeight(x, z, type, level, view.randomState);
+					int got = baker.height(type, x, z);
+					int err = got - want;
+					n++;
+					if (err == 0) exact++;
+					absErr += Math.abs(err);
+					maxErr = Math.max(maxErr, Math.abs(err));
+					hist[Math.clamp(err, -4, 4) + 4]++;
+				}
+			out.append(String.format("%s exact %d/%d mean |err| %.2f max %d hist[-4..4] %s; ", type, exact, n, absErr / (double) n, maxErr, Arrays.toString(hist)));
+		}
+		return out.toString();
+	}
+
+	private static String key(WorldgenView view, net.minecraft.world.level.levelgen.structure.StructureStart start) {
+		var id = view.registries.lookupOrThrow(net.minecraft.core.registries.Registries.STRUCTURE).getKey(start.getStructure());
+		return id == null ? start.getStructure().toString() : id.toString();
+	}
+
+	/** {total, same state, same block, best vertical offset, matches at that offset} for baked level 0 blocks against the real world. */
+	private static long[] compareBlocks(net.minecraft.server.level.ServerLevel level, BakedStructure baked) {
+		var chunks = new java.util.HashMap<Long, net.minecraft.world.level.chunk.LevelChunk>();
+		int range = 6;
+		long[] byDy = new long[range * 2 + 1];
+		long total = 0, same = 0, sameBlock = 0;
+		var pos = new net.minecraft.core.BlockPos.MutableBlockPos();
+		for (long v : baked.mips[0]) {
+			BlockState want = baked.palette[(int) ((v >>> 30) & 0xFFFL)];
+			if (want == null) continue;
+			int x = baked.minX + (int) (v & 0x3FFL);
+			int z = baked.minZ + (int) ((v >>> 10) & 0x3FFL);
+			int y = baked.minY + (int) ((v >>> 20) & 0x3FFL);
+			var chunk = chunks.computeIfAbsent(net.minecraft.world.level.ChunkPos.pack(x >> 4, z >> 4), k -> level.getChunk(x >> 4, z >> 4));
+			total++;
+			BlockState got = chunk.getBlockState(pos.set(x, y, z));
+			if (got == want) same++;
+			if (got.getBlock() == want.getBlock()) sameBlock++;
+			for (int dy = -range; dy <= range; dy++) {
+				if (chunk.getBlockState(pos.set(x, y + dy, z)).getBlock() == want.getBlock()) byDy[dy + range]++;
+			}
+		}
+		int best = 0;
+		for (int i = 0; i < byDy.length; i++) if (byDy[i] > byDy[best]) best = i;
+		return new long[] {total, same, sameBlock, best - range, byDy[best]};
 	}
 
 	private static int scale(int rgb, float f) {
