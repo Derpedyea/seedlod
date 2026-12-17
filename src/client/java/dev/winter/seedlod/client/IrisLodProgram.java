@@ -210,16 +210,17 @@ final class IrisLodProgram implements AutoCloseable {
 				float x = (float)(node.key.blockX() - pos.x), z = (float)(node.key.blockZ() - pos.z);
 				float y = (float)(node.minY - pos.y);
 				int used;
+				int waterStart = node.bounds.start(FaceBounds.Layer.IRIS_WATER);
 				if (shadow) {
 					// Shadow views need both sides, including off-camera casters.
-					if (node.ends[0] == 0) continue;
+					if (waterStart == 0) continue;
 					ranges[0] = 0;
-					ranges[1] = node.ends[0];
+					ranges[1] = waterStart;
 					used = 2;
 				} else {
-					if (water && node.ends[0] == node.count) continue;
-					var layer = water ? FaceBounds.Layer.SURFACE : node.key.level() <= SurfaceMesh.LAST_BED_LEVEL
-						? FaceBounds.Layer.OPAQUE : FaceBounds.Layer.ALL;
+					if (water && waterStart == node.count) continue;
+					var layer = water ? FaceBounds.Layer.IRIS_WATER : node.key.level() <= SurfaceMesh.LAST_BED_LEVEL
+						? FaceBounds.Layer.IRIS_TERRAIN : FaceBounds.Layer.ALL;
 					used = node.bounds.select(ranges, planes, x, y, z, layer);
 					if (used == 0) continue;
 				}

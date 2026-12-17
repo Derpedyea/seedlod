@@ -33,7 +33,7 @@ record TerrainModels(BlockStateModelSet blocks, FluidStateModelSet fluids, Block
 	}
 
 	static final Direction[] SIDES = {Direction.UP, Direction.WEST, Direction.EAST, Direction.NORTH, Direction.SOUTH, Direction.DOWN};
-	static final int WATER = 1, LEAVES = 2, CUTOUT = 3;
+	static final int WATER = 1, LEAVES = 2, CUTOUT = 3, ICE = 4;
 
 	// One sprite rectangle for merged faces, or the four baked position/UV pairs for a model.
 	record Face(int id, @Nullable BlockTintSource tint, int material, int shade, int[] vertices) {}
@@ -82,7 +82,7 @@ record TerrainModels(BlockStateModelSet blocks, FluidStateModelSet fluids, Block
 			this.parts.clear();
 			block.collectParts(this.random, this.parts);
 			boolean leaves = state.is(BlockTags.LEAVES);
-			int material = leaves ? LEAVES : state.isSolidRender() ? 0 : CUTOUT;
+			int baseMaterial = leaves ? LEAVES : state.isSolidRender() ? 0 : CUTOUT;
 			boolean hasQuads = false;
 			Face[] surfaces = new Face[6];
 			Face[][] quads = new Face[7][];
@@ -90,6 +90,8 @@ record TerrainModels(BlockStateModelSet blocks, FluidStateModelSet fluids, Block
 			var particle = block.particleMaterial().sprite();
 			BlockTintSource particleTint = null;
 			for (int side = 0; side <= 6; side++) {
+				// Only the top of ordinary translucent ice belongs in the surface pass.
+				int material = side == 0 && state.is(Blocks.ICE) ? ICE : baseMaterial;
 				Direction direction = side == 6 ? null : SIDES[side];
 				List<Face> faces = new ArrayList<>();
 				for (var part : this.parts) {
@@ -127,7 +129,7 @@ record TerrainModels(BlockStateModelSet blocks, FluidStateModelSet fluids, Block
 			}
 			// Crossed plants often have only unculled quads. Match their particle sprite
 			// to a tinted quad instead of tinting unrelated textures (e.g. a flower pot).
-			Face fallback = sprite(particle, particleTint, material);
+			Face fallback = sprite(particle, particleTint, baseMaterial);
 			for (int i = 0; i < 6; i++) if (surfaces[i] == null) surfaces[i] = fallback;
 			boolean ao = state.getLightEmission() == 0 && !parts.isEmpty() && parts.getFirst().useAmbientOcclusion();
 			return new Model(surfaces, overlays, quads, !hasQuads && state.getRenderShape() == RenderShape.MODEL, ao);

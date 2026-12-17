@@ -221,7 +221,7 @@ public final class NativeRenderer {
 		terrain.update(camera.pos, near, visible, horizon.pending());
 		if (visible.isEmpty()) return;
 		Part part = horizon.prepare(camera, view, mc.gameRenderer.mainRenderTarget(),
-			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion + mask.version);
+			mc.options.getEffectiveRenderDistance() * 16, terrain.sceneVersion, mask.version);
 		if (part != Part.REUSE) {
 			var target = horizon.target(part);
 			boolean resume = part == Part.SECOND;
@@ -333,17 +333,18 @@ public final class NativeRenderer {
 			if (!frustum.testAab(x, y, z, x + size, (float) (node.maxY - pos.y), z + size)) continue;
 			float half = size * 0.5f;
 			float dx = Math.abs(x + half), dz = Math.abs(z + half);
+			int surfaceStart = node.bounds.start(FaceBounds.Layer.SURFACE);
 			boolean layered = cached && key.level() <= SurfaceMesh.LAST_BED_LEVEL;
 			if (water) {
 				// A single contiguous suffix. Never bridge a culled gap into opaque faces.
 				java.util.Arrays.fill(skip, 0);
-				skip[1] = node.ends[0];
-				node.submitted = node.count - node.ends[0];
+				skip[1] = surfaceStart;
+				node.submitted = node.count - surfaceStart;
 			} else {
 				boolean covered = node.insideHandoff(dx + half, dz + half, pos.y, edge) && mask.covers(key);
-				if (covered && (!cached || node.ends[0] == node.count)) continue;
+				if (covered && (!cached || surfaceStart == node.count)) continue;
 				if (squaredLength(Math.max(0, dx - half), Math.max(0, dz - half)) > world.radius * world.radius) continue;
-				if (layered && node.ends[0] < node.count && part != Part.FIRST
+				if (layered && surfaceStart < node.count && part != Part.FIRST
 						&& node.bounds.select(ranges, frustum, x, y, z, FaceBounds.Layer.SURFACE) > 0) waterNodes.add(node);
 				var layer = layered ? FaceBounds.Layer.OPAQUE : covered ? FaceBounds.Layer.SURFACE : FaceBounds.Layer.ALL;
 				int used = node.bounds.select(ranges, frustum, x, y, z, layer);

@@ -1,0 +1,25 @@
+# Seed 42. Cross the eight-chunk handoff on a frozen river, then fly south.
+cmd gamemode spectator
+cmd gamerule minecraft:advance_time false
+cmd gamerule minecraft:send_command_feedback false
+cmd time set 3500
+cmd weather clear
+cmd tp @s 4950 123 956 137 26
+sleep 3
+idle
+sleep 2
+shot river
+cmd tp @s 4785 125 806 -58 28
+sleep 5
+shot trees
+cmd tp @s 4870 120 758 0 26
+sleep 5
+shot south
+record 60
+flight 3 3 -22 64 2
+sleep 1
+shot arrival
+sleep 4
+shot settled
+sleep 1
+quit

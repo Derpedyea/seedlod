@@ -188,14 +188,15 @@ public final class FaceRunsTest {
 	}
 
 	private static void checkRanges() {
-		// Two surfaces, one outside the view, and a water rectangle at y=16.
+		// Terrain, ice outside the view, and a water rectangle at y=16.
 		// Only the water floor at y=0 intersects the test volume.
-		int[] words = {0, 3 << 12 | 63, 40 << 6, 3 << 12, 16 << 12 | 16 << 27, 4 << 12 | 63,
-			0, 0, TerrainModels.WATER << 24, 0};
+		int[] words = {0, 3 << 12 | 63, 40 << 6, 4 << 12, 16 << 12 | 16 << 27, 5 << 12 | 63,
+			0, 0, TerrainModels.ICE << 24, 0, TerrainModels.WATER << 24, 0};
 		int[] ends = new int[FaceBounds.GROUPS * FaceBounds.BUCKETS];
+		int ice = FaceBounds.ICE * FaceBounds.GROUPS;
 		int water = FaceBounds.WATER * FaceBounds.GROUPS;
-		Arrays.fill(ends, water - FaceBounds.GROUPS, water, 1);
-		Arrays.fill(ends, water - FaceBounds.GROUPS + FaceBounds.group(words[2]), water, 2);
+		Arrays.fill(ends, ice - FaceBounds.GROUPS, water, 1);
+		Arrays.fill(ends, ice + FaceBounds.group(words[2]), water, 2);
 		Arrays.fill(ends, water, ends.length, 3);
 		// Workers build bounds from their direct upload block. Both views must agree.
 		var block = ByteBuffer.allocateDirect(words.length * Integer.BYTES).order(ByteOrder.nativeOrder());
@@ -219,7 +220,14 @@ public final class FaceRunsTest {
 		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.ALL);
 		if (used != 2 || ranges[0] != 0 || ranges[1] != 3) throw new AssertionError("adjacent ranges");
 		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.OPAQUE);
-		if (used != 2 || ranges[0] != 0 || ranges[1] != 2) throw new AssertionError("water in opaque pass");
+		if (used != 2 || ranges[0] != 0 || ranges[1] != 1) throw new AssertionError("ice in opaque pass");
+		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.SURFACE);
+		if (used != 2 || ranges[0] != 1 || ranges[1] != 3 || bounds.start(FaceBounds.Layer.SURFACE) != 1)
+			throw new AssertionError("ice and water must share the native surface pass");
+		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.IRIS_TERRAIN);
+		if (used != 2 || ranges[0] != 0 || ranges[1] != 2) throw new AssertionError("ice missing from Iris terrain");
+		used = bounds.select(ranges, view, 0, 0, 0, FaceBounds.Layer.IRIS_WATER);
+		if (used != 2 || ranges[0] != 2 || ranges[1] != 3) throw new AssertionError("ice in Iris water");
 	}
 
 	// Random traffic against a reference bitmap. Ranges stay aligned, disjoint and inside

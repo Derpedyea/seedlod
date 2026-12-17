@@ -32,7 +32,7 @@ automatically. It defaults to a 128-chunk radius. Change it in Mod Menu or set `
   caves and builds in the current session. They expire with distance and are never saved to disk.
   More distant terrain comes from the seed. The renderer skips dynamic block entities, approximates
   lighting and uses one variant per weighted block model.
-- LODs 0 and 1 render the seabed before the water. The finest meshes also keep submerged plants,
+- LODs 0 and 1 render the seabed before water and translucent ice. The finest meshes also keep submerged plants,
   coral and structures from captured chunks. Without a shader pack, the distance through water
   controls how much of the bottom shows through. The renderer blends from the vanilla seabed
   over the last two loaded chunks and fades to simpler water before the coarser levels take over.

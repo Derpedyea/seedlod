@@ -39,6 +39,11 @@ It checks the reef from two angles for a sudden brightness change or a missing b
 It also checks that two sand ridges remain visible through the water beyond vanilla's eight chunks.
 Review the approach frames for straight edges while chunks load.
 
+For frozen rivers, run the standalone client with `--route bench/ice.txt` at 1920×1080 and
+run `python3 bench/check_water.py OUTPUT`. The south view checks for a brightness step across
+the eight-chunk boundary. The arrival and settled views check for patches that change several
+seconds after the flight stops. Inspect the other two angles and the flight for grid lines through the ice.
+
 ### Iris shader packs
 
 Set IRIS to the Iris JAR and PACK to the shader ZIP. The runner copies both into the test instance,

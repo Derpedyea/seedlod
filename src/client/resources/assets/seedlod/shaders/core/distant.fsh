@@ -80,29 +80,50 @@ void main() {
     float dist = length(relativePosition);
     float built = distanceXZ < edge + 8.0 ? texelFetch(Handoff, ivec2(floor(handoffXZ / 16.0)) & 127, 0).r : 0.0;
     if (distanceXZ > radius) discard;
-    // Cached water takes over the surface during the fade. Direct draws
+    // Cached water and ice take over during the fade. Direct draws
     // and pack composites retain their opaque fallback below vanilla water.
-    bool blendWater = false;
+    int flags = int(TextureMat[3].z);
+    bool ice = material == 4;
+    bool blendSurface = false;
+    bool iceBacking = false;
 #ifndef PACK_SKY
-    blendWater = material > 16 && (int(TextureMat[3].z) & 1) != 0 && relativePosition.y < 0.0;
     float fade = 0.0;
-    if (blendWater) {
-        fade = (1.0 - bedVisibility(distanceXZ, edge)) * smoothstep(8.0, 24.0, dist);
-        if (built > 0.75 && fade == 0.0) discard;
+    if ((flags & 1) != 0 && relativePosition.y < 0.0) {
+        if (ice) {
+            // A ready ice surface can draw immediately. Looking ahead to other
+            // chunks' beds kept whole rectangles of LOD ice over vanilla ice.
+            float band = min(32.0, edge * 0.5);
+            fade = built > 0.25 ? smoothstep(edge - band, edge, distanceXZ) : 1.0;
+            // Keep a dark floor at terrain depth where the real bed is missing.
+            // Only the outer fade and unbuilt columns take over surface depth.
+            iceBacking = fade == 0.0;
+            blendSurface = !iceBacking;
+        } else if (material > 16) {
+            fade = (1.0 - bedVisibility(distanceXZ, edge)) * smoothstep(8.0, 24.0, dist);
+            if (built > 0.75 && fade == 0.0) discard;
+            blendSurface = true;
+        }
     }
 #endif
     // Keep the opaque samples under the vanilla transition for the second
     // pass. Zero alpha prevents these hidden samples from resolving alone.
-    int flags = int(TextureMat[3].z);
-    bool hidden = built > 0.75 && !blendWater;
-    if (hidden && (material >= 16 || (flags & 1) == 0 || ((flags >> 4) & 7) > 1)) discard;
-    bool bedOnly = built > 0.25 && !blendWater;
-    if (material < 16 && material != 2 && texel.a < 0.5) discard;
+    bool hidden = built > 0.75 && !blendSurface && !iceBacking;
+    if (hidden && (ice || material >= 16 || (flags & 1) == 0 || ((flags >> 4) & 7) > 1)) discard;
+    bool bedOnly = built > 0.25 && !blendSurface;
+    if (!ice && material < 16 && material != 2 && texel.a < 0.5) discard;
     vec3 color = texel.rgb * surface;
     float coverage = hidden ? 0.0 : 1.0;
-    if (material >= 16) {
+    vec3 layer = color;
+    float alpha = texel.a;
+    if (ice) {
+        // Vanilla also draws water under the ice. Fold its approximate 70%
+        // opacity into this layer so the bed doesn't brighten as we take over.
+        vec3 underIce = vec3(0.16, 0.18, 0.24) * surface;
+        color = bedOnly ? underIce : mix(underIce, layer, alpha);
+        alpha = mix(alpha, 1.0, 0.70);
+        layer = mix(underIce, layer, texel.a / alpha);
+    } else if (material >= 16) {
         float depth = float(max(material - 16, 1));
-        vec3 water = color;
         float shallow = exp2(-depth * 0.30);
         vec3 bed = mix(vec3(0.39, 0.45, 0.49), vec3(0.76, 0.77, 0.69), shallow);
         color = mix(color * vec3(0.88, 0.85, 0.77), bed * ColorModulator.a, 0.58 * shallow);
@@ -110,21 +131,20 @@ void main() {
         float offshore = smoothstep(edge, edge + 180.0, distanceXZ);
         color *= mix(vec3(0.75, 0.79, 0.93), vec3(1.0), offshore);
         color = mix(color, ColorModulator.rgb, offshore * 0.24 * pow(1.0 - abs(relativePosition.y) / dist, 4.0));
-        if (bedOnly) color = water * vec3(0.28, 0.3, 0.34);
-#ifndef PACK_SKY
-        else if (blendWater) {
-#ifdef NEAR_WATER
-            color = throughWater(color, water, texel.a, dist, distanceXZ);
-#endif
-            // Crossfade the vanilla floor into the LOD result. Premultiply both
-            // contributions so the resolve applies the water opacity once.
-            float opacity = mix(texel.a, 1.0, fade);
-            color = mix(water * texel.a, color, fade) / max(opacity, 0.001);
-            // Alpha 1 identifies ordinary terrain. Water stores half its desired opacity.
-            coverage = 0.5 * opacity;
-        }
-#endif
+        if (bedOnly) color = layer * vec3(0.28, 0.3, 0.34);
     }
+#ifndef PACK_SKY
+    if (blendSurface) {
+#ifdef NEAR_WATER
+        color = throughWater(color, layer, alpha, dist, distanceXZ);
+#endif
+        // Blend from the vanilla floor, applying the surface opacity only once.
+        float opacity = mix(alpha, 1.0, fade);
+        color = mix(layer * alpha, color, fade) / max(opacity, 0.001);
+        // Alpha 1 identifies ordinary terrain. Surfaces store half their desired opacity.
+        coverage = 0.5 * opacity;
+    }
+#endif
     float end = TextureMat[1].y;
     // Keep weather, blindness and other short-range fog. Clear air should
     // still have visible distance haze without swallowing the whole horizon.

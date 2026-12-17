@@ -88,7 +88,6 @@ final class NativeTerrain implements AutoCloseable {
 		boolean queued;
 		@Nullable MeshArena.Slot faces;
 		int minY, maxY, count, submitted;
-		int[] ends;
 		FaceBounds bounds;
 		Node(Key key) { this.key = key; }
 
@@ -493,7 +492,6 @@ final class NativeTerrain implements AutoCloseable {
 				node.faces = null;
 			}
 			node.count = mesh.count();
-			node.ends = mesh.ends();
 			node.bounds = mesh.bounds();
 			node.minY = mesh.minY();
 			node.maxY = mesh.maxY();

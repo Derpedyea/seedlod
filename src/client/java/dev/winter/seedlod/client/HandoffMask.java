@@ -11,6 +11,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
@@ -156,7 +157,11 @@ final class HandoffMask implements AutoCloseable {
 			// The highest occupied block, or one below the world for an empty column.
 			int top = Math.max(chunk.getMinY(), chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
 			int bottom = top;
-			while (bottom > chunk.getMinY() && !chunk.getFluidState(this.cursor.set(baseX + lx, bottom, baseZ + lz)).isEmpty()) bottom--;
+			while (bottom > chunk.getMinY()) {
+				var state = chunk.getBlockState(this.cursor.set(baseX + lx, bottom, baseZ + lz));
+				if (state.getFluidState().isEmpty() && !state.is(Blocks.ICE)) break;
+				bottom--;
+			}
 			if (bottom < top) water = Math.max(water, top);
 			low = Math.min(low, bottom);
 			high = Math.max(high, top);

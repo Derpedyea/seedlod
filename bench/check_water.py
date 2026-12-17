@@ -1,4 +1,4 @@
-"""Check water transitions on the motion and seabed routes."""
+"""Check transitions over open water and ice."""
 import argparse
 from pathlib import Path
 import statistics
@@ -67,12 +67,47 @@ def check_seabed(run):
         raise ValueError('Expected visible sand ridges beyond vanilla water')
 
 
+def check_ice(run):
+    # This strip crosses the straight eight-chunk boundary on the frozen river.
+    shot = run / 'screenshots/south.png'
+    with shot.open('rb') as image:
+        if image.read(24)[16:] != struct.pack('>II', 1920, 1080):
+            raise ValueError('Expected a 1920x1080 screenshot')
+    raw = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(shot),
+                                   '-vf', 'crop=300:110:750:478', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+    rows = [statistics.fmean(raw[i:i+300]) for i in range(0, len(raw), 300)]
+    if len(rows) != 110 or not 130 < statistics.fmean(rows) < 175:
+        raise ValueError('Expected daylight ice in the centre of the river')
+    step = max(abs(a - b) for a, b in zip(rows, rows[6:]))
+    print(f'{run.name} maximum six-pixel ice luma change {step:.1f}/255')
+    if step > 6:
+        raise ValueError('Visible ice seam')
+
+    # After the flight the near ice is loaded. Waiting for unrelated sections
+    # used to leave a bright rectangle here for several seconds after stopping.
+    def patches(name):
+        frame = run / 'screenshots' / (name + '.png')
+        data = subprocess.check_output(['ffmpeg', '-loglevel', 'error', '-i', str(frame),
+                                        '-vf', 'crop=640:160:640:600', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'])
+        if len(data) != 640 * 160:
+            raise ValueError('Expected the frozen river after the flight')
+        return [statistics.fmean(data[i:i+64]) for i in range(0, len(data), 64)]
+
+    arrival, settled = patches('arrival'), patches('settled')
+    drift = max(abs(a - b) for a, b in zip(arrival, settled))
+    print(f'{run.name} maximum delayed ice luma change {drift:.1f}/255')
+    if drift > 2:
+        raise ValueError('Ice changed after the camera stopped')
+
+
 def check(run, complementary=False):
     route = (run / 'route.txt').read_text()
+    if not complementary and route == Path(__file__).with_name('ice.txt').read_text():
+        return check_ice(run)
     if not complementary and route == Path(__file__).with_name('seabed.txt').read_text():
         return check_seabed(run)
     if route != Path(__file__).with_name('motion.txt').read_text():
-        raise ValueError('Expected the motion.txt or standalone seabed.txt route')
+        raise ValueError('Expected motion.txt or the standalone seabed.txt or ice.txt route')
     shot = run / 'screenshots' / 'capture10080.png'
     with shot.open('rb') as image:
         if image.read(24)[16:] != struct.pack('>II', 1920, 1080):

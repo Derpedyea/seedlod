@@ -5,7 +5,31 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check_water import check_seabed, check_shader_edge
+from check_water import check_ice, check_seabed, check_shader_edge
+
+
+class Ice(unittest.TestCase):
+    def measure(self, brightness, delay=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / 'screenshots').mkdir()
+            (run / 'screenshots/south.png').write_bytes(bytes(16) + struct.pack('>II', 1920, 1080))
+            rows = b''.join(bytes([brightness(y)]) * 300 for y in range(110))
+            settled = bytes([150]) * (640 * 160)
+            arrival = bytes([150 + delay]) * 64 + settled[64:]
+            with patch('check_water.subprocess.check_output', side_effect=[rows, arrival, settled]):
+                check_ice(run)
+
+    def test_fade(self):
+        self.measure(lambda y: 160 - y // 6)
+
+    def test_delayed_patch(self):
+        with self.assertRaisesRegex(ValueError, 'Ice changed after'):
+            self.measure(lambda y: 155, delay=4)
+
+    def test_opaque_ice(self):
+        with self.assertRaisesRegex(ValueError, 'Visible ice seam'):
+            self.measure(lambda y: 181 if y < 32 else 151)
 
 
 class Seabed(unittest.TestCase):
